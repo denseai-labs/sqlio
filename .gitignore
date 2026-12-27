@@ -32,3 +32,5 @@ CMakeUserPresets.json
 # The corpus test writes its report to the working directory (in the build
 # tree under ctest); a run from the repository root leaves it here.
 /conformance_corpus_report.txt
+
+/site

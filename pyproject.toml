@@ -49,12 +49,12 @@ wheel.packages = ["python/sqlio", "python/sqlio_django"]  # the driver; the Djan
 cmake.build-type = "Release"
 build-dir = "build/python/{wheel_tag}"
 # The sdist holds what builds and tests the package: the engine, the module,
-# its tests. Not the engine's own test suites, corpora, benchmarks, docs or
+# its tests. Not the engine's own test suites, corpora, benchmarks, docs, site or
 # the repository's tooling (gitignore patterns, so `!` keeps tests/python;
 # sdist.include would also take its ignored __pycache__).
 sdist.exclude = [
   "/.*", "/AGENT_GUIDE.md", "/AGENTS.md", "/CLAUDE.md",
-  "/bench", "/docs", "/tools", "/tests/*", "!/tests/python",
+  "/bench", "/docs", "/site", "/tools", "/tests/*", "!/tests/python",
   "*.db", "/conformance_corpus_report.txt",
 ]
 
