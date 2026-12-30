@@ -205,7 +205,7 @@ jobs:
     # The same files to PyPI, after the GitHub Release (which can be edited
     # or deleted; a version on PyPI can never be uploaded again). Trusted
     # publishing: PyPI accepts this workflow (wheels.yml), in the environment
-    # pypi, of diixo/sqlio, as the project sqlio's publisher; no token or
+    # pypi, of denseai-labs/sqlio, as the project sqlio's publisher; no token or
     # password is stored anywhere. The owner can add required reviewers to
     # the environment (repository settings) so each upload waits for approval;
     # a deployment-branch rule there must allow the tags v*.

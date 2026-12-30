@@ -34,7 +34,7 @@ classifiers = [
 ]
 
 [project.urls]
-Repository = "https://github.com/diixo/sqlio"
+Repository = "https://github.com/denseai-labs/sqlio"
 
 [project.optional-dependencies]
 test = ["pytest>=8"]

@@ -23,4 +23,4 @@ and a shell, `python -m sqlio [filename] [sql]`, like `python -m sqlite3`.
 
 sqlio is an independent project. It is not affiliated with, sponsored by or endorsed by the SQLite project or its authors, and it does not contain or run SQLite code.
 
-Source, documentation, the supported SQL subset and the differences from `sqlite3`: <https://github.com/diixo/sqlio>
+Source, documentation, the supported SQL subset and the differences from `sqlite3`: <https://github.com/denseai-labs/sqlio>
