@@ -66,8 +66,9 @@ struct ParseResult {
   std::size_t tail = 0;
 };
 
-// kStatement: the M4 subset; functions other than the M4 ones, CURRENT_*,
-// GLOB/REGEXP/MATCH and -> are UNSUPPORTED. kSchema: the CREATE TABLE text
+// kStatement: the M4 subset; functions other than the M4 ones and
+// CURRENT_DATE, CURRENT_TIME and CURRENT_TIMESTAMP (M6-4), GLOB/REGEXP/MATCH
+// and -> are UNSUPPORTED. kSchema: the CREATE TABLE text
 // of a schema SQLite wrote: the expressions inside DEFAULT (...), CHECK
 // (...) and AS (...) are passed over (anything SQLite stored there reads),
 // and the rest may use them (catalog, M4-4).

@@ -15,10 +15,7 @@ namespace {
 
 // The engine's messages the report repeats, as binder.cpp, executor.cpp and
 // pragma.cpp word them.
-constexpr const char* kDefaultInsert = "an INSERT leaving out a column with a DEFAULT is not supported";
-constexpr const char* kDefaultRow =
-    "a row without a value for a column with a DEFAULT (one written before ALTER TABLE ADD COLUMN gave it one) is "
-    "not read";
+constexpr const char* kDefaultInsert = "an INSERT leaving out a column whose DEFAULT is not supported";
 constexpr const char* kUnenforced =
     "writing a table joined by a foreign key while foreign_keys is on is not supported until M6-11";
 constexpr const char* kUtf16 = "SQL on a UTF-16 database is not supported";
@@ -48,9 +45,9 @@ struct Lift {
 };
 constexpr Lift kLifts[] = {
     {"a table with indexes", "M6-5 (indexes)"},
-    {"writing a table with CHECK, NOT NULL or ON CONFLICT", "M6-4 (constraints), M6-10 (ON CONFLICT)"},
-    {"an INSERT leaving out a column with a DEFAULT", "M6-4 (DEFAULT)"},
-    {"a row without a value for a column with a DEFAULT", "M6-4 (DEFAULT)"},
+    {"writing a table with ON CONFLICT clauses", "M6-10 (ON CONFLICT)"},
+    {"a CHECK of the table is not supported", "M6.5-6 (built-in functions)"},
+    {"an INSERT leaving out a column whose DEFAULT", "M6.5-6 (built-in functions)"},
     {"writing a table joined by a foreign key", "M6-11 (foreign keys)"},
     {"view ", "M6.5 (views, triggers)"},
     {"trigger ", "M6.5 (views, triggers)"},
@@ -163,15 +160,15 @@ Result<FileCheck> check_database(Database& db, Transaction& txn) {
         table.access = Access::kReadOnly;
         table.reasons.push_back(text_of(b.unwritable));
       }
-      bool has_default = false;      // binder.cpp's kDefault: any column, the rowid's included
-      bool default_column = false;   // executor.cpp's kDefaultColumn: not the rowid's
-      for (std::size_t j = 0; j < b.columns.size(); ++j) {
-        if (!b.columns[j].has_default) continue;
-        has_default = true;
-        default_column = default_column || static_cast<std::int32_t>(j) != b.rowid_alias;
+      // binder.cpp's kDefaultUnsupported: a DEFAULT (not the rowid's)
+      // outside the subset refuses an INSERT that leaves its column out (one
+      // SQLite refuses too gives SQLite's error: no limit of sqlio's).
+      bool default_refused = false;
+      for (std::size_t j = 0; j < b.columns.size() && b.constraints != nullptr; ++j) {
+        if (static_cast<std::int32_t>(j) == b.rowid_alias) continue;
+        default_refused = default_refused || b.constraints->default_status[j].code() == StatusCode::kUnsupported;
       }
-      if (has_default) limit.write.emplace_back(kDefaultInsert);
-      if (default_column) limit.read.emplace_back(kDefaultRow);
+      if (default_refused) limit.write.emplace_back(kDefaultInsert);
       if (joined_tables.count(key(e.name)) != 0) limit.write.emplace_back(kUnenforced);
     }
     // The executor runs no SQL on a UTF-16 database (exec::run_select,

@@ -85,12 +85,15 @@ Status decode_row(const sql::BindTable& table, std::int64_t rowid, const std::st
                                                            record.size(), &columns, wanted);
   if (!decoded.ok()) return decoded;
   row->rowid = rowid;
-  for (std::size_t j = columns.size(); j < table.columns.size(); ++j) {
-    if (static_cast<std::int32_t>(j) != table.rowid_alias && table.columns[j].has_default) {
-      return kDefaultColumn;  // added by ALTER TABLE ... DEFAULT
-    }
-  }
+  const std::size_t stored = columns.size();
   columns.resize(table.columns.size(), Value::null());
+  for (std::size_t j = stored; j < table.columns.size(); ++j) {
+    // Added by ALTER TABLE ... DEFAULT after the row was written: the
+    // DEFAULT's value (OP_Column's P4, sqlite3ColumnDefault).
+    if (static_cast<std::int32_t>(j) == table.rowid_alias || !table.columns[j].has_default) continue;
+    if (table.constraints == nullptr) return kDefaultColumn;  // a text even ParseMode::kSchema refused
+    columns[j] = table.constraints->stored_defaults[j];
+  }
   for (std::size_t j = 0; j < table.columns.size(); ++j) {
     if (static_cast<std::int32_t>(j) == table.rowid_alias) {
       columns[j] = Value::of_integer(rowid);
@@ -120,16 +123,19 @@ std::vector<bool> used_columns(const sql::BoundStatement& bound, std::size_t cou
   return used;
 }
 
-// The record of a row: each column with its affinity, the INTEGER PRIMARY
+// Each column's affinity applied to a row's values (sqlite3TableAffinity),
+// the INTEGER PRIMARY KEY's left as it is.
+void apply_affinities(const sql::BindTable& table, std::vector<Value>* columns) {
+  for (std::size_t j = 0; j < columns->size(); ++j) {
+    if (static_cast<std::int32_t>(j) == table.rowid_alias) continue;
+    (*columns)[j] = sql::apply_column_affinity(std::move((*columns)[j]), table.columns[j].affinity);
+  }
+}
+
+// The record of a row whose affinities are applied: the INTEGER PRIMARY
 // KEY as NULL (its value is the rowid).
 std::string encode_row(const TableRows& t, std::vector<Value> columns) {
-  for (std::size_t j = 0; j < columns.size(); ++j) {
-    if (static_cast<std::int32_t>(j) == t.table->rowid_alias) {
-      columns[j] = Value::null();
-    } else {
-      columns[j] = sql::apply_column_affinity(std::move(columns[j]), t.table->columns[j].affinity);
-    }
-  }
+  if (t.table->rowid_alias >= 0) columns[static_cast<std::size_t>(t.table->rowid_alias)] = Value::null();
   return sqlite_format::encode_record(columns, t.schema_format);
 }
 
@@ -293,6 +299,9 @@ class SelectQuery final : public Query {
     evaluator_.set_max_value_size(c.max_value_size);
     evaluator_.set_nondeterministic_flag(c.nondeterministic);
   }
+
+  // The clock shared with the statement's other evaluators (an INSERT's).
+  void set_clock(StatementClock* clock) { evaluator_.set_clock(clock); }
 
   Status start() {
     // computeLimitRegisters: LIMIT then OFFSET, before any row.
@@ -569,15 +578,81 @@ class SelectQuery final : public Query {
 
 Status rowid_conflict(const sql::BindTable& t) { return t.rowid_alias >= 0 ? kPrimaryKeyConflict : kRowidConflict; }
 
-// One row of values into the table.
-Status insert_row(const Context& c, const TableRows& t, const std::vector<Value>& values, WriteResult* out) {
+// The constraints of the statement's table (M6-4), as
+// sqlite3GenerateConstraintChecks tests them on a row about to be written.
+class RowConstraints {
+ public:
+  RowConstraints(const Context& c, const sql::BindTable& table, StatementClock* clock) : table_(table) {
+    if (table.constraints == nullptr) return;
+    for (const sql::TableConstraints::Program& p : table.constraints->programs) {
+      evaluators_.push_back(std::make_unique<Evaluator>(p.statement, p.bound, no_parameters()));
+      evaluators_.back()->set_max_value_size(c.max_value_size);
+      evaluators_.back()->set_clock(clock);
+    }
+    for (const sql::TableConstraints::Check& check : table.constraints->checks) reads_rowid_ |= check.rowid;
+  }
+
+  // Whether a CHECK reads the rowid: a new one is then taken first.
+  bool reads_rowid() const { return reads_rowid_; }
+
+  // The DEFAULT of column `j`, if it has one.
+  Result<std::optional<Value>> default_value(std::size_t j) {
+    if (table_.constraints == nullptr || table_.constraints->defaults[j] < 0) return std::optional<Value>();
+    const std::size_t program = static_cast<std::size_t>(table_.constraints->defaults[j]);
+    Result<Value> v = evaluators_[program]->evaluate(table_.constraints->programs[program].root, nullptr);
+    if (!v.ok()) return v.status();
+    return std::optional<Value>(std::move(v).value());
+  }
+
+  // NOT NULL column by column (not the INTEGER PRIMARY KEY, whose NULL is a
+  // new rowid), then each CHECK, on `row` after its affinities. For an
+  // UPDATE (`update`), only the columns its SET changes, and the CHECKs
+  // that read one of them or the rowid it changes
+  // (sqlite3ExprReferencesUpdatedColumn).
+  Status check(const Row& row, const sql::BoundUpdate* update) {
+    const auto changed = [update](std::size_t j) {
+      return update == nullptr || update->column_values[j] != sql::kNoExpr;
+    };
+    for (std::size_t j = 0; j < row.columns.size(); ++j) {
+      if (static_cast<std::int32_t>(j) == table_.rowid_alias || !table_.columns[j].not_null || !changed(j)) continue;
+      if (row.columns[j].type == Value::Type::kNull) return kNotNullFailed;
+    }
+    if (table_.constraints == nullptr) return Status::Ok();
+    for (const sql::TableConstraints::Check& check : table_.constraints->checks) {
+      if (update != nullptr) {
+        bool reads = check.rowid && update->rowid_value != sql::kNoExpr;
+        for (std::size_t j = 0; j < check.columns.size() && !reads; ++j) reads = check.columns[j] && changed(j);
+        if (!reads) continue;
+      }
+      Result<bool> holds = evaluators_[check.program]->holds(table_.constraints->programs[check.program].root, &row);
+      if (!holds.ok()) return holds.status();
+      if (!holds.value()) return kCheckFailed;
+    }
+    return Status::Ok();
+  }
+
+ private:
+  const sql::BindTable& table_;
+  std::vector<std::unique_ptr<Evaluator>> evaluators_;  // one for each program
+  bool reads_rowid_ = false;
+};
+
+// One row of values into the table; `defaults`: for each column left out,
+// its DEFAULT's value, if it has one.
+Status insert_row(const Context& c, const TableRows& t, RowConstraints& constraints, const std::vector<Value>& values,
+                  const std::vector<std::optional<Value>>& defaults, WriteResult* out) {
   const sql::BoundInsert& ins = c.bound->insert;
   const Status interrupted = check_interrupt(c);
   if (!interrupted.ok()) return interrupted;
-  std::vector<Value> columns(t.table->columns.size(), Value::null());
-  for (std::size_t j = 0; j < columns.size(); ++j) {
+  Row row;
+  row.columns.assign(t.table->columns.size(), Value::null());
+  for (std::size_t j = 0; j < row.columns.size(); ++j) {
     const std::int32_t place = ins.column_values[j];
-    if (place >= 0) columns[j] = values[static_cast<std::size_t>(place)];
+    if (place >= 0) {
+      row.columns[j] = values[static_cast<std::size_t>(place)];
+    } else if (defaults[j]) {
+      row.columns[j] = *defaults[j];
+    }
   }
   std::optional<std::int64_t> rowid;
   if (ins.rowid_value >= 0) {
@@ -587,23 +662,39 @@ Status insert_row(const Context& c, const TableRows& t, const std::vector<Value>
       if (!rowid) return kMismatch;
     }
   }
-  std::string record = encode_row(t, std::move(columns));
-  // OP_MakeRecord comes after the rowid's OP_NotExists: a taken rowid is
-  // CONSTRAINT even for a record over the limit (the row staged here is
+  apply_affinities(*t.table, &row.columns);
+  std::string record = encode_row(t, row.columns);
+  // OP_MakeRecord comes after the constraints and the rowid's OP_NotExists:
+  // a constraint fails even a record over the limit (a row staged here is
   // taken back with the statement).
   const bool too_long = record.size() > c.max_value_size;
-  if (rowid) {
-    const Status inserted = c.txn->insert_with_rowid(*t.rows, *rowid, std::move(record));
-    if (inserted.code() == StatusCode::kConstraint) return rowid_conflict(*t.table);
-    if (!inserted.ok()) return inserted;
-    if (too_long) return kValueTooBig;
-    out->last_rowid = *rowid;
-  } else {
-    if (too_long) return kValueTooBig;
+  if (!rowid && constraints.reads_rowid()) {
+    // OP_NewRowid comes before the constraints: a CHECK reads the new rowid.
     Result<std::int64_t> id = c.txn->insert_with_new_rowid(*t.rows, std::move(record),
                                                            /*random_when_full=*/!t.table->autoincrement);
     if (!id.ok()) return id.status();
+    row.rowid = id.value();
+    const Status checked = constraints.check(row, nullptr);
+    if (!checked.ok()) return checked;
+    if (too_long) return kValueTooBig;
     out->last_rowid = id.value();
+  } else {
+    row.rowid = rowid.value_or(0);  // no CHECK reads it when it is new
+    const Status checked = constraints.check(row, nullptr);
+    if (!checked.ok()) return checked;
+    if (rowid) {
+      const Status inserted = c.txn->insert_with_rowid(*t.rows, *rowid, std::move(record));
+      if (inserted.code() == StatusCode::kConstraint) return rowid_conflict(*t.table);
+      if (!inserted.ok()) return inserted;
+      if (too_long) return kValueTooBig;
+      out->last_rowid = *rowid;
+    } else {
+      if (too_long) return kValueTooBig;
+      Result<std::int64_t> id = c.txn->insert_with_new_rowid(*t.rows, std::move(record),
+                                                             /*random_when_full=*/!t.table->autoincrement);
+      if (!id.ok()) return id.status();
+      out->last_rowid = id.value();
+    }
   }
   out->inserted = true;
   ++out->changes;
@@ -620,11 +711,23 @@ Status insert_rows(const Context& c, WriteResult* out) {
   Result<TableRows> opened = open_rows(c, ins.table);
   if (!opened.ok()) return opened.status();
   const TableRows t = opened.value();
-  if (source.source == sql::Insert::Source::kDefaultValues) return insert_row(c, t, {}, out);
+  StatementClock clock;
+  RowConstraints constraints(c, ins.table, &clock);
+  // The DEFAULTs of the columns left out, computed once before any row
+  // (sqlite3ExprCodeFactorable: constants run once, at the start).
+  std::vector<std::optional<Value>> defaults(ins.table.columns.size());
+  for (std::size_t j = 0; j < defaults.size(); ++j) {
+    if (ins.column_values[j] >= 0 || static_cast<std::int32_t>(j) == ins.table.rowid_alias) continue;
+    Result<std::optional<Value>> v = constraints.default_value(j);
+    if (!v.ok()) return v.status();
+    defaults[j] = std::move(v).value();
+  }
+  if (source.source == sql::Insert::Source::kDefaultValues) return insert_row(c, t, constraints, {}, defaults, out);
   if (source.source == sql::Insert::Source::kValues) {
     Evaluator evaluator(*c.statement, *c.bound, parameters);
     evaluator.set_max_value_size(c.max_value_size);
     evaluator.set_nondeterministic_flag(c.nondeterministic);
+    evaluator.set_clock(&clock);
     for (const std::vector<ExprId>& exprs : source.rows) {
       std::vector<Value> values;
       for (const ExprId e : exprs) {
@@ -632,7 +735,7 @@ Status insert_rows(const Context& c, WriteResult* out) {
         if (!v.ok()) return v.status();
         values.push_back(std::move(v).value());
       }
-      const Status inserted = insert_row(c, t, values, out);
+      const Status inserted = insert_row(c, t, constraints, values, defaults, out);
       if (!inserted.ok()) return inserted;
     }
     return Status::Ok();
@@ -645,6 +748,7 @@ Status insert_rows(const Context& c, WriteResult* out) {
     in_order = i < ins.column_values.size() && ins.column_values[i] == static_cast<std::int32_t>(i);
   }
   SelectQuery query(c, ins.select, !in_order);
+  query.set_clock(&clock);
   Status status = query.start();
   if (!status.ok()) return status;
   const bool same_table = ins.select.table && !ins.select.table->schema_table &&
@@ -664,11 +768,11 @@ Status insert_rows(const Context& c, WriteResult* out) {
       buffered.push_back(std::move(values));
       continue;
     }
-    status = insert_row(c, t, values, out);
+    status = insert_row(c, t, constraints, values, defaults, out);
     if (!status.ok()) return status;
   }
   for (const std::vector<Value>& values : buffered) {
-    status = insert_row(c, t, values, out);
+    status = insert_row(c, t, constraints, values, defaults, out);
     if (!status.ok()) return status;
   }
   return Status::Ok();
@@ -705,9 +809,12 @@ Status update_rows(const Context& c, WriteResult* out) {
   Result<TableRows> opened = open_rows(c, up.table);
   if (!opened.ok()) return opened.status();
   const TableRows t = opened.value();
+  StatementClock clock;
   Evaluator evaluator(*c.statement, *c.bound, c.parameters != nullptr ? *c.parameters : no_parameters());
   evaluator.set_max_value_size(c.max_value_size);
   evaluator.set_nondeterministic_flag(c.nondeterministic);
+  evaluator.set_clock(&clock);
+  RowConstraints constraints(c, up.table, &clock);
   std::vector<std::int64_t> rowids;
   Status status = matching_rowids(c, t, up.where, evaluator, &rowids);
   if (!status.ok()) return status;
@@ -732,14 +839,19 @@ Status update_rows(const Context& c, WriteResult* out) {
       if (!n) return kMismatch;
       new_rowid = *n;
     }
-    std::vector<Value> columns = row.columns;
-    for (std::size_t j = 0; j < columns.size(); ++j) {
+    Row next;
+    next.rowid = new_rowid;
+    next.columns = row.columns;
+    for (std::size_t j = 0; j < next.columns.size(); ++j) {
       if (up.column_values[j] == sql::kNoExpr) continue;
       Result<Value> v = evaluator.evaluate(up.column_values[j], &row);
       if (!v.ok()) return v.status();
-      columns[j] = std::move(v).value();
+      next.columns[j] = std::move(v).value();
     }
-    std::string record = encode_row(t, std::move(columns));
+    apply_affinities(*t.table, &next.columns);
+    status = constraints.check(next, &up);
+    if (!status.ok()) return status;
+    std::string record = encode_row(t, std::move(next.columns));
     const bool too_long = record.size() > c.max_value_size;  // OP_MakeRecord, after OP_NotExists
     if (new_rowid == rowid) {
       if (too_long) return kValueTooBig;

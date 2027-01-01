@@ -4,7 +4,9 @@
 #include "sql/number.h"
 #include "sql/value.h"
 
+#include <chrono>
 #include <cstddef>
+#include <cstdio>
 #include <limits>
 #include <utility>
 
@@ -56,7 +58,53 @@ sql::CompareOp compare_op(Tk op) {
   }
 }
 
+// CURRENT_DATE ('YYYY-MM-DD'), CURRENT_TIME ('HH:MM:SS') and
+// CURRENT_TIMESTAMP (both, a space between) at `unix_ms`, in UTC, the
+// seconds truncated (datetime.c's date, time and datetime of 'now').
+Value current_time_value(sql::Function which, std::int64_t unix_ms) {
+  constexpr std::int64_t kDay = 86400000;
+  std::int64_t days = unix_ms / kDay;
+  std::int64_t in_day = unix_ms % kDay;
+  if (in_day < 0) {
+    in_day += kDay;
+    --days;
+  }
+  // The proleptic Gregorian calendar, as SQLite's computeYMD (days from
+  // civil, H. Hinnant's algorithm).
+  const std::int64_t z = days + 719468;
+  const std::int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+  const std::int64_t doe = z - era * 146097;
+  const std::int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+  const std::int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  const std::int64_t mp = (5 * doy + 2) / 153;
+  const std::int64_t day = doy - (153 * mp + 2) / 5 + 1;
+  const std::int64_t month = mp < 10 ? mp + 3 : mp - 9;
+  const std::int64_t year = yoe + era * 400 + (month <= 2 ? 1 : 0);
+  const std::int64_t seconds = in_day / 1000;
+  char text[32];
+  if (which == sql::Function::kCurrentDate) {
+    std::snprintf(text, sizeof text, "%04lld-%02lld-%02lld", static_cast<long long>(year), static_cast<long long>(month),
+                  static_cast<long long>(day));
+  } else if (which == sql::Function::kCurrentTime) {
+    std::snprintf(text, sizeof text, "%02lld:%02lld:%02lld", static_cast<long long>(seconds / 3600),
+                  static_cast<long long>(seconds / 60 % 60), static_cast<long long>(seconds % 60));
+  } else {
+    std::snprintf(text, sizeof text, "%04lld-%02lld-%02lld %02lld:%02lld:%02lld", static_cast<long long>(year),
+                  static_cast<long long>(month), static_cast<long long>(day), static_cast<long long>(seconds / 3600),
+                  static_cast<long long>(seconds / 60 % 60), static_cast<long long>(seconds % 60));
+  }
+  return Value::of_text(text);
+}
+
 }  // namespace
+
+std::int64_t StatementClock::unix_ms() {
+  if (!ms_) {
+    ms_ = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
+              .count();
+  }
+  return *ms_;
+}
 
 Value literal_value(const Expr& e, bool negate) {
   switch (e.kind) {
@@ -229,6 +277,14 @@ Result<bool> Evaluator::test(ExprId root, const Row* row) {
   Result<Value> v = run(root, row, Use::kIfFalse, true);
   if (!v.ok()) return v.status();
   return sql::is_true(v.value(), false);
+}
+
+// A CHECK constraint: sqlite3ExprIfTrue(..., SQLITE_JUMPIFNULL), which
+// jumps past the error when the value is true or NULL.
+Result<bool> Evaluator::holds(ExprId root, const Row* row) {
+  Result<Value> v = run(root, row, Use::kIfTrue, true);
+  if (!v.ok()) return v.status();
+  return sql::is_true(v.value(), true);
 }
 
 Result<Value> Evaluator::run(ExprId root, const Row* row, Use use, bool null_jumps) {
@@ -671,6 +727,11 @@ Result<Value> Evaluator::run(ExprId root, const Row* row, Use use, bool null_jum
           case sql::Function::kSubstr: v = n == 2 ? sql::substr_function(f.a, f.b) : sql::substr_function(f.a, f.b, f.c); break;
           case sql::Function::kRound: v = n == 1 ? sql::round_function(f.a) : sql::round_function(f.a, f.b); break;
           case sql::Function::kLike: v = n == 2 ? sql::like(f.b, f.a) : sql::like(f.b, f.a, f.c); break;  // like(pattern, string)
+          case sql::Function::kCurrentDate:
+          case sql::Function::kCurrentTime:
+          case sql::Function::kCurrentTimestamp:
+            v = current_time_value(b.function, (clock_ != nullptr ? *clock_ : own_clock_).unix_ms());
+            break;
           default: return kNotEvaluated;
         }
         if (!v.ok()) return v.status();

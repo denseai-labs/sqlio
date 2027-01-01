@@ -30,8 +30,11 @@ TEST(ResultCodesTest, EveryStatusHasItsSqliteCode) {
       {Status(StatusCode::kConstraint, "x"), SQLITE_CONSTRAINT},
       {Status(StatusCode::kConstraint, StatusDetail::kPrimaryKey, "x"), SQLITE_CONSTRAINT_PRIMARYKEY},
       {Status(StatusCode::kConstraint, StatusDetail::kRowid, "x"), SQLITE_CONSTRAINT_ROWID},
+      {Status(StatusCode::kConstraint, StatusDetail::kNotNull, "x"), SQLITE_CONSTRAINT_NOTNULL},
+      {Status(StatusCode::kConstraint, StatusDetail::kCheck, "x"), SQLITE_CONSTRAINT_CHECK},
       {Status(StatusCode::kMismatch, "x"), SQLITE_MISMATCH},
       {Status(StatusCode::kError, "x"), SQLITE_ERROR},
+      {Status(StatusCode::kError, StatusDetail::kMissingCollation, "x"), SQLITE_ERROR_MISSING_COLLSEQ},
       {Status(StatusCode::kFull, "x"), SQLITE_FULL},
       {Status(StatusCode::kInterrupted, "x"), SQLITE_INTERRUPT},
       {Status(StatusCode::kIoError, "x"), SQLITE_IOERR},
@@ -62,6 +65,9 @@ TEST(ResultCodesTest, HeaderValuesAreSqlites) {
   EXPECT_EQ(SQLIO_IOERR_FSYNC, SQLITE_IOERR_FSYNC);
   EXPECT_EQ(SQLIO_CONSTRAINT_PRIMARYKEY, SQLITE_CONSTRAINT_PRIMARYKEY);
   EXPECT_EQ(SQLIO_CONSTRAINT_ROWID, SQLITE_CONSTRAINT_ROWID);
+  EXPECT_EQ(SQLIO_CONSTRAINT_NOTNULL, SQLITE_CONSTRAINT_NOTNULL);
+  EXPECT_EQ(SQLIO_CONSTRAINT_CHECK, SQLITE_CONSTRAINT_CHECK);
+  EXPECT_EQ(SQLIO_ERROR_MISSING_COLLSEQ, SQLITE_ERROR_MISSING_COLLSEQ);
   EXPECT_EQ(SQLIO_WARNING, SQLITE_WARNING);
   EXPECT_EQ(SQLIO_ROW, SQLITE_ROW);
   EXPECT_EQ(SQLIO_DONE, SQLITE_DONE);
@@ -78,7 +84,8 @@ TEST(ResultCodesTest, HeaderValuesAreSqlites) {
 
 TEST(ResultCodesTest, TextsAreSqlites) {
   std::vector<int> codes = {-1, 255, 256, 999, SQLITE_ROW, SQLITE_DONE, SQLITE_ABORT_ROLLBACK, SQLITE_BUSY_SNAPSHOT,
-                            SQLITE_IOERR_FSYNC, SQLITE_CONSTRAINT_PRIMARYKEY, SQLITE_CONSTRAINT_ROWID};
+                            SQLITE_IOERR_FSYNC, SQLITE_CONSTRAINT_PRIMARYKEY, SQLITE_CONSTRAINT_ROWID,
+                            SQLITE_CONSTRAINT_NOTNULL, SQLITE_CONSTRAINT_CHECK};
   for (int c = 0; c <= 30; ++c) codes.push_back(c);
   for (const int c : codes) EXPECT_STREQ(error_string(c), sqlite3_errstr(c)) << "code " << c;
 }

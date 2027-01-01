@@ -880,6 +880,51 @@ TEST(ExecutorTest, InterruptsStopBetweenRows) {
   EXPECT_TRUE(p.same_contents()) << "the delete took nothing";
 }
 
+// CURRENT_DATE, CURRENT_TIME and CURRENT_TIMESTAMP (M6-4): the statement
+// clock's time in UTC, the seconds truncated, as SQLite's date, time and
+// datetime of 'now' format it; the clock reads the system's once.
+TEST(ExecutorTest, CurrentTimeKeywordsFormatTheStatementsClock) {
+  const std::string text = "SELECT CURRENT_DATE, CURRENT_TIME, CURRENT_TIMESTAMP";
+  const sql::ParseResult parsed = sql::parse_statement(text);
+  ASSERT_TRUE(parsed.status.ok()) << parsed.status.to_string();
+  const sql::TableLookup none = [](const std::string&) { return Result<std::optional<sql::BindTable>>(std::nullopt); };
+  const Result<sql::BoundStatement> bound = sql::bind_statement(parsed.statement, text, none);
+  ASSERT_TRUE(bound.ok()) << bound.status().to_string();
+  struct Case {
+    std::int64_t unix_ms;
+    const char* date;
+    const char* time;
+  };
+  const Case cases[] = {
+      {0, "1970-01-01", "00:00:00"},
+      {999, "1970-01-01", "00:00:00"},
+      {-1, "1969-12-31", "23:59:59"},
+      {951782399999, "2000-02-28", "23:59:59"},
+      {951782400000, "2000-02-29", "00:00:00"},
+      {951868800000, "2000-03-01", "00:00:00"},
+      {4102444799999, "2099-12-31", "23:59:59"},
+      {1798720496789, "2026-12-31", "12:34:56"},
+  };
+  const std::vector<Value> parameters;
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.unix_ms);
+    StatementClock clock(c.unix_ms);
+    Evaluator evaluator(parsed.statement, bound.value(), parameters, &bound.value().select.results);
+    evaluator.set_clock(&clock);
+    std::vector<std::string> got;
+    for (const sql::ResultItem& item : bound.value().select.results) {
+      const Result<Value> v = evaluator.result(item, nullptr);
+      ASSERT_TRUE(v.ok());
+      got.push_back(v.value().bytes);
+    }
+    EXPECT_EQ(got, (std::vector<std::string>{c.date, c.time, std::string(c.date) + " " + c.time}));
+  }
+  StatementClock system;
+  const std::int64_t first = system.unix_ms();
+  EXPECT_GT(first, 1767225600000) << "the system clock (after 2026-01-01), in milliseconds since 1970";
+  EXPECT_EQ(system.unix_ms(), first) << "the same for the rest of the run";
+}
+
 }  // namespace
 }  // namespace exec
 }  // namespace sqlio

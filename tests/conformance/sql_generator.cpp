@@ -22,6 +22,10 @@ const std::vector<std::string> kCastTypes = {"INTEGER", "REAL", "TEXT", "BLOB", 
 
 const std::vector<std::string> kCollations = {"BINARY", "NOCASE", "RTRIM", "nocase"};
 
+// A column's CHECK after its name (M6-4): some rows break each.
+const std::vector<std::string> kChecks = {"<> 7", "IS NOT NULL", "< 100", "NOT LIKE 'a%'", ">= -1", "IS NOT 'abc'",
+                                          "BETWEEN -5 AND 1e9", "IN (0, 1, 2, 'abc', 2.5)"};
+
 }  // namespace
 
 SqlGenerator::SqlGenerator(std::uint64_t seed) : rng_(seed) {}
@@ -55,8 +59,22 @@ std::string SqlGenerator::create(Table& t) {
     s += t.columns[i];
     const std::string& type = pick(kTypes);
     if (!type.empty()) s += " " + type;
+    // Constraints (M6-4), each part drawn in a statement of its own.
+    switch (below(12)) {
+      case 0: s += " NOT NULL"; break;
+      case 1: s += " DEFAULT (" + literal() + ")"; break;
+      case 2: s += " NOT NULL DEFAULT " + pick({"0", "'d'", "-1", "2.5", "x'00'", "TRUE"}); break;
+      case 3: {
+        const std::string& check = pick(kChecks);
+        s += " CHECK (" + t.columns[i] + " " + check + ")";
+        break;
+      }
+      case 4: s += " COLLATE " + pick(kCollations); break;
+      default: break;
+    }
   }
   if (key_as_table_constraint) s += chance(50) ? ", PRIMARY KEY(id)" : ", PRIMARY KEY(id DESC)";
+  if (t.columns.size() >= 2 && chance(20)) s += ", CHECK (c0 IS NOT c1)";
   return s + ")";
 }
 

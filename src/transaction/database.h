@@ -12,6 +12,7 @@
 #include "schema/table_schema.h"
 #include "core/result.h"
 #include "sql/ast.h"
+#include "sql/binder.h"
 #include "storage/schema.h"
 #include "storage/durable_table.h"
 #include "storage/storage.h"
@@ -56,6 +57,10 @@ struct ResolvedTable {
   // Not OK when no transaction may write it (TableBase::write_refusal): a
   // table with indexes before M6-5.
   Status write_status;
+  // Its CHECK and DEFAULT expressions (null if it has neither), or, not OK,
+  // why they cannot be used (M6-4): an expression outside the subset.
+  std::shared_ptr<const sql::TableConstraints> constraints;
+  Status constraints_status;
 };
 
 class Database final : private catalog::CatalogFiles {
@@ -211,6 +216,11 @@ class Database final : private catalog::CatalogFiles {
   Result<std::optional<catalog::CatalogEntry>> committed_entry(const std::string& name);
   // The definition parsed from `sql`, cached by text.
   Result<std::shared_ptr<const schemadef::TableSchema>> schema_of(const std::string& sql);
+  // The CHECK and DEFAULT expressions of the table `sql` defines as
+  // `schema` (sql::bind_table_constraints), cached with its definition;
+  // null if it has neither.
+  Result<std::shared_ptr<const sql::TableConstraints>> constraints_of(const std::string& sql,
+                                                                      const schemadef::TableSchema& schema);
   // The rows of catalog object `entry`, opened once; SNAPSHOT_TOO_OLD for
   // a table dropped (and its name maybe reused) since `entry` was read.
   // Shared, so that a caller holds the table before a DDL statement's
@@ -261,6 +271,10 @@ class Database final : private catalog::CatalogFiles {
   struct CachedSchema {
     std::shared_ptr<const schemadef::TableSchema> schema;
     std::list<const std::string*>::iterator position;  // in schemas_lru_
+    // constraints_of's result, once it is asked for.
+    bool constraints_built = false;
+    std::shared_ptr<const sql::TableConstraints> constraints;
+    Status constraints_status;
   };
   std::map<std::string, CachedSchema> schemas_;  // by CREATE TABLE text
   std::list<const std::string*> schemas_lru_;    // keys of schemas_, most recently used first

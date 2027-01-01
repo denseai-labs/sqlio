@@ -37,10 +37,13 @@ TEST(FileCheckLiftedByTest, EachKindOfReasonHasItsTask) {
 TEST(FileCheckLiftedByTest, SeveralReasonsGiveEachTaskOnce) {
   using Reasons = std::vector<std::string>;
   EXPECT_EQ(lifted_by(Reasons{"UTF-16 text encoding", "auto-vacuum"}), "not planned yet (file format, ADR-0007)");
-  EXPECT_EQ(lifted_by(Reasons{"an INSERT leaving out a column with a DEFAULT is not supported",
+  EXPECT_EQ(lifted_by(Reasons{"writing a table with ON CONFLICT clauses is not supported",
                               "writing a table joined by a foreign key while foreign_keys is on is not supported "
                               "until M6-11"}),
-            "M6-4 (DEFAULT); M6-11 (foreign keys)");
+            "M6-10 (ON CONFLICT); M6-11 (foreign keys)");
+  EXPECT_EQ(lifted_by(Reasons{"a CHECK of the table is not supported",
+                              "an INSERT leaving out a column whose DEFAULT is not supported"}),
+            "M6.5-6 (built-in functions)");
   // Each reason alone: a name holding "; " adds no task.
   EXPECT_EQ(lifted_by(Reasons{"STRICT table a; auto-vacuum"}), "not planned yet (ADR-0013: by census)");
   EXPECT_EQ(lifted_by(Reasons{}), "");

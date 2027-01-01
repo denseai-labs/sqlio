@@ -23,6 +23,7 @@ add_executable(sqlio_conformance_tests
   sql_differential.cpp
   sql_generator.cpp
   sql_differential_test.cpp
+  constraints_differential_test.cpp
   digest.cpp
   slt_runner.cpp
   slt_test.cpp)

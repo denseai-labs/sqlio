@@ -55,7 +55,10 @@
 **   committed); SQLIO_IOERR_FSYNC: a COMMIT whose outcome is unknown:
 **   it was written but not made durable, so it may or may not survive a
 **   crash (COMMIT_OUTCOME_UNKNOWN);
-** - SQLIO_CONSTRAINT_PRIMARYKEY, SQLIO_CONSTRAINT_ROWID;
+** - SQLIO_CONSTRAINT_PRIMARYKEY, SQLIO_CONSTRAINT_ROWID,
+**   SQLIO_CONSTRAINT_NOTNULL, SQLIO_CONSTRAINT_CHECK;
+** - SQLIO_ERROR_MISSING_COLLSEQ: CREATE TABLE naming a collation there is
+**   none of;
 ** - SQLIO_READONLY: a write on a read-only connection or on a file
 **   sqlio cannot write;
 ** - SQLIO_TOOBIG, SQLIO_RANGE, SQLIO_MISMATCH, SQLIO_FULL,
@@ -131,9 +134,12 @@ typedef void (*sqlio_destructor_type)(void*);
 #define SQLIO_DONE 101
 
 /* The extended result codes sqlio reports (SQLite's values). */
+#define SQLIO_ERROR_MISSING_COLLSEQ (SQLIO_ERROR | (1 << 8))
 #define SQLIO_ABORT_ROLLBACK (SQLIO_ABORT | (2 << 8))
 #define SQLIO_BUSY_SNAPSHOT (SQLIO_BUSY | (2 << 8))
 #define SQLIO_IOERR_FSYNC (SQLIO_IOERR | (4 << 8))
+#define SQLIO_CONSTRAINT_CHECK (SQLIO_CONSTRAINT | (1 << 8))
+#define SQLIO_CONSTRAINT_NOTNULL (SQLIO_CONSTRAINT | (5 << 8))
 #define SQLIO_CONSTRAINT_PRIMARYKEY (SQLIO_CONSTRAINT | (6 << 8))
 #define SQLIO_CONSTRAINT_ROWID (SQLIO_CONSTRAINT | (10 << 8))
 

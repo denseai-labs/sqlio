@@ -53,6 +53,7 @@ const char* const kSchema =
     "CREATE TABLE ck(a CHECK (a > 0), b);"
     "CREATE TABLE wr(k PRIMARY KEY, v) WITHOUT ROWID;"
     "CREATE TABLE oc(id INTEGER PRIMARY KEY ON CONFLICT REPLACE, v);"
+    "CREATE TABLE cx(a CHECK (a GLOB 'x*'), b DEFAULT (hex(1)));"
     "CREATE TABLE vals(id INTEGER PRIMARY KEY, i INTEGER, t TEXT, n NUMERIC, f REAL, bl BLOB, x,"
     " tn TEXT COLLATE NOCASE, tr TEXT COLLATE RTRIM);";
 
@@ -728,16 +729,20 @@ TEST(SqlBinderTest, TablesTheSubsetCannotUseAreUnsupported) {
   EXPECT_EQ(code("INSERT INTO ix VALUES (1, 2)"), StatusCode::kUnsupported) << "and not written until M6-5";
   EXPECT_EQ(code("UPDATE ix SET p = 1"), StatusCode::kUnsupported);
   EXPECT_EQ(code("DELETE FROM ix"), StatusCode::kUnsupported) << "DELETE too, unlike a table with constraints";
-  EXPECT_EQ(code("INSERT INTO w VALUES (1, 2, 3)"), StatusCode::kUnsupported) << "NOT NULL and CHECK: M6";
-  EXPECT_EQ(code("UPDATE w SET m = 1"), StatusCode::kUnsupported);
+  EXPECT_EQ(code("INSERT INTO w VALUES (1, 2, 3)"), StatusCode::kOk) << "NOT NULL and CHECK since M6-4";
+  EXPECT_EQ(code("UPDATE w SET m = 1"), StatusCode::kOk);
   EXPECT_EQ(code("DELETE FROM w"), StatusCode::kOk);
-  EXPECT_EQ(code("INSERT INTO ck VALUES (1, 2)"), StatusCode::kUnsupported) << "CHECK alone";
+  EXPECT_EQ(code("INSERT INTO ck VALUES (1, 2)"), StatusCode::kOk) << "CHECK alone";
+  EXPECT_EQ(code("INSERT INTO cx VALUES (1, 2)"), StatusCode::kUnsupported) << "a CHECK outside the subset";
+  EXPECT_EQ(code("UPDATE cx SET b = 1"), StatusCode::kUnsupported);
+  EXPECT_EQ(code("DELETE FROM cx"), StatusCode::kOk);
+  EXPECT_EQ(code("SELECT * FROM cx"), StatusCode::kOk);
   EXPECT_EQ(code("INSERT INTO oc VALUES (1, 2)"), StatusCode::kUnsupported) << "ON CONFLICT REPLACE on the key";
   EXPECT_EQ(code("SELECT * FROM wr"), StatusCode::kUnsupported) << "WITHOUT ROWID";
   EXPECT_EQ(code("SELECT rowid FROM wr"), StatusCode::kUnsupported);
   EXPECT_EQ(code("INSERT INTO nn VALUES (1, 2)"), StatusCode::kOk) << "NOT NULL on the rowid holds anyway";
   EXPECT_EQ(code("SELECT * FROM w"), StatusCode::kOk);
-  EXPECT_EQ(code("INSERT INTO dflt(a) VALUES (1)"), StatusCode::kUnsupported) << "DEFAULT: M6";
+  EXPECT_EQ(code("INSERT INTO dflt(a) VALUES (1)"), StatusCode::kOk) << "DEFAULT since M6-4";
   EXPECT_EQ(code("INSERT INTO dflt(b, a) VALUES (1, 2)"), StatusCode::kOk);
   EXPECT_EQ(code("DELETE FROM sqlite_master"), StatusCode::kError);
   EXPECT_EQ(code("SELECT * FROM temp.t"), StatusCode::kUnsupported);

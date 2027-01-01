@@ -31,6 +31,7 @@
 #include "sql/binder.h"
 
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 namespace sqlio {
@@ -59,6 +60,20 @@ inline bool too_big(const Value& v, std::uint64_t limit) noexcept {
 // lookups, an INSERT ... SELECT's temporary rows).
 std::uint64_t record_size(const std::vector<Value>& values) noexcept;
 
+// The time of a statement's run (sqlite3StmtCurrentTime), which CURRENT_DATE,
+// CURRENT_TIME and CURRENT_TIMESTAMP give: the system clock's when first
+// read, then the same for the rest of the run.
+class StatementClock {
+ public:
+  StatementClock() = default;
+  explicit StatementClock(std::int64_t unix_ms) : ms_(unix_ms) {}  // a fixed time
+  // Milliseconds since 1970-01-01 00:00:00 UTC.
+  std::int64_t unix_ms();
+
+ private:
+  std::optional<std::int64_t> ms_;
+};
+
 class Evaluator {
  public:
   // `results`: the SELECT's result columns, which aliases stand for.
@@ -74,6 +89,10 @@ class Evaluator {
   // Whether `id`, a condition (WHERE, CASE WHEN), is true for `row`.
   Result<bool> test(sql::ExprId id, const Row* row);
 
+  // Whether `id`, a CHECK constraint, holds for `row`: true or NULL
+  // (sqlite3ExprIfTrue(..., SQLITE_JUMPIFNULL)).
+  Result<bool> holds(sql::ExprId id, const Row* row);
+
   // The value of a result column (an expression, or a column `*` gave).
   Result<Value> result(const sql::ResultItem& item, const Row* row);
 
@@ -88,6 +107,10 @@ class Evaluator {
   // SQLITE_DETERMINISTIC is called: such a call stops an autocommit
   // statement from being retried (ADR-0001, ADR-0008). Null: not tracked.
   void set_nondeterministic_flag(bool* flag) noexcept { nondeterministic_ = flag; }
+
+  // The clock CURRENT_* read, shared with the statement's other evaluators;
+  // by default the evaluator's own.
+  void set_clock(StatementClock* clock) noexcept { clock_ = clock; }
 
  private:
   // How a frame's value is used: as a value, or as SQLite's jumps
@@ -131,6 +154,8 @@ class Evaluator {
   std::uint64_t max_value_size_ = ~std::uint64_t{0};
   bool oversized_ = false;  // a frame finished with a value over max_value_size_
   bool* nondeterministic_ = nullptr;
+  StatementClock own_clock_;
+  StatementClock* clock_ = nullptr;
   std::vector<Frame> stack_;
   std::vector<sql::ExprId> simplified_;
 };

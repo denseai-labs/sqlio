@@ -15,14 +15,23 @@
 //   reading, so only what was read is validated. sqlite_schema is read
 //   from the catalog as the transaction sees it (its rowids are not kept:
 //   UNSUPPORTED).
-// - INSERT: values converted by their column's affinity; the rowid's value
-//   NULL for a new rowid, else an integer (a lossless conversion, else
-//   MISMATCH); an existing rowid is CONSTRAINT (kPrimaryKeyConflict or
-//   kRowidConflict). INSERT ... SELECT reads all its rows first.
+// - INSERT: a column left out takes its DEFAULT (each evaluated once,
+//   before any row, as SQLite factors constants out), else NULL; values
+//   converted by their column's affinity; the rowid's value NULL for a new
+//   rowid, else an integer (a lossless conversion, else MISMATCH); then the
+//   constraints as sqlite3GenerateConstraintChecks tests them (M6-4): NOT
+//   NULL column by column, each CHECK (true or NULL passes) on the values
+//   after affinity, and last an existing rowid, CONSTRAINT
+//   (kPrimaryKeyConflict or kRowidConflict). A new rowid is taken before
+//   the CHECKs when one reads it. INSERT ... SELECT reads all its rows
+//   first.
 // - UPDATE: the matching rowids first, then each row in ascending order,
-//   read again, its SET values computed from the row as it was; a new
-//   rowid moves the row (an integer, else MISMATCH; CONSTRAINT if taken by
-//   another row).
+//   read again, its SET values computed from the row as it was; NOT NULL
+//   on the columns SET changes and the CHECKs that read one of them (or
+//   the rowid, when SET changes it); a new rowid moves the row (an
+//   integer, else MISMATCH; CONSTRAINT if taken by another row).
+// - A row written before ALTER TABLE ADD COLUMN reads the column's
+//   DEFAULT's value (sql::TableConstraints::stored_defaults).
 // - DELETE: the matching rowids first, then each row.
 // A statement that fails takes back its own writes and only them
 // (Transaction::rollback_statement); the transaction stays active.
@@ -49,6 +58,11 @@ namespace exec {
 // SQLITE_CONSTRAINT_ROWID, sqlite3RowidConstraint).
 inline constexpr Status kPrimaryKeyConflict(StatusCode::kConstraint, StatusDetail::kPrimaryKey, "UNIQUE constraint failed: INTEGER PRIMARY KEY");
 inline constexpr Status kRowidConflict(StatusCode::kConstraint, StatusDetail::kRowid, "UNIQUE constraint failed: rowid");
+// A NOT NULL column given NULL, a CHECK false (SQLITE_CONSTRAINT_NOTNULL,
+// SQLITE_CONSTRAINT_CHECK; M6-4). SQLite's texts name the column or the
+// constraint; these are fixed (NFR-SEC-03) until M6.6-1.
+inline constexpr Status kNotNullFailed(StatusCode::kConstraint, StatusDetail::kNotNull, "NOT NULL constraint failed");
+inline constexpr Status kCheckFailed(StatusCode::kConstraint, StatusDetail::kCheck, "CHECK constraint failed");
 
 // What a statement works with. The statement, its binding and the
 // parameters must outlive the run (and a Query).

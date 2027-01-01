@@ -35,6 +35,7 @@
 #include "core/result.h"
 #include "core/status.h"
 #include "format/compare.h"
+#include "format/sqlite_codec.h"
 #include "sql/ast.h"
 #include "sql/user_functions.h"
 #include "sql/value.h"
@@ -55,8 +56,11 @@ struct BindColumn {
   std::string name;
   Affinity affinity = Affinity::kBlob;
   std::string collation = "BINARY";  // as declared; BINARY, NOCASE or RTRIM in any case
-  bool has_default = false;          // DEFAULT: an INSERT must not leave it out (M6)
+  bool has_default = false;          // DEFAULT (its expression: TableConstraints::defaults)
+  bool not_null = false;             // NOT NULL (ignored on the INTEGER PRIMARY KEY, as in SQLite)
 };
+
+struct TableConstraints;
 
 // A table as the binder needs it.
 struct BindTable {
@@ -68,6 +72,8 @@ struct BindTable {
   Status unusable;                // not OK: every statement on it fails so
   Status unwritable;              // not OK: INSERT and UPDATE fail so
   Status read_only;               // not OK: INSERT, UPDATE and DELETE fail so
+  // Its CHECK and DEFAULT expressions (M6-4); null if it has neither.
+  std::shared_ptr<const TableConstraints> constraints;
 };
 
 // The definition of a table name (schema already checked), or nothing if
@@ -103,6 +109,9 @@ enum class Function : std::uint8_t {
   kUpper,
   kQuote,              // M6-2
   kCompileoptionUsed,  // sqlite_compileoption_used, M6-2
+  kCurrentDate,        // CURRENT_DATE, M6-4
+  kCurrentTime,        // CURRENT_TIME
+  kCurrentTimestamp,   // CURRENT_TIMESTAMP
   kUser,               // a function the connection registered (BoundExpr::user)
 };
 
@@ -194,6 +203,58 @@ struct BoundStatement {
   BoundDelete del;
 };
 
+// The CHECK and DEFAULT expressions of a table (M6-4), each parsed from the
+// table's CREATE TABLE text on its own (as `SELECT expr`) and bound as
+// SQLite resolves it (sqlite3ResolveSelfReference with NC_IsCheck; a
+// DEFAULT as sqlite3AddDefaultValue checks it), so that one expression
+// outside the subset refuses only what needs it.
+struct TableConstraints {
+  struct Program {
+    Statement statement;
+    BoundStatement bound;   // parallel to statement.exprs
+    ExprId root = kNoExpr;  // the expression
+  };
+  std::vector<Program> programs;
+  struct Check {
+    std::size_t program = 0;
+    std::vector<bool> columns;  // the columns it reads (the INTEGER PRIMARY KEY counts as the rowid)
+    bool rowid = false;         // it reads the rowid
+  };
+  // In the order SQLite tests them (Table.pCheck): each column's in the
+  // order written, then the table's. Not OK: the first CHECK that cannot
+  // be evaluated, and the table is not written.
+  std::vector<Check> checks;
+  Status checks_status;
+  // For each column: its DEFAULT's program, or -1; and, not OK, why its
+  // DEFAULT cannot be evaluated: an INSERT that leaves the column out is
+  // refused so (never for the INTEGER PRIMARY KEY, whose DEFAULT SQLite
+  // never evaluates).
+  std::vector<std::int32_t> defaults;
+  std::vector<Status> default_status;
+  // For each column: the value rows written before it was added (ALTER
+  // TABLE ADD COLUMN) read, as sqlite3ColumnDefault computes it
+  // (sqlite3ValueFromExpr with the column's affinity); NULL without a
+  // DEFAULT or for a DEFAULT of a shape that gives no value.
+  std::vector<sqlite_format::Value> stored_defaults;
+  // The functions the expressions call, lower case: a statement of a
+  // connection that defines or removed one of them is refused, since the
+  // programs are bound to the built-in functions.
+  std::vector<std::string> functions;
+};
+
+// A DEFAULT that is not constant: the only DEFAULT error SQLite gives while
+// it creates a table (sqlite3AddDefaultValue); others come from an INSERT
+// that leaves the column out.
+inline constexpr Status kDefaultNotConstant(StatusCode::kError, "default value of column is not constant");
+
+// The constraints of `table` from its CREATE TABLE text `sql`, which SQLite
+// may have written (anything ParseMode::kSchema reads). Each expression's
+// error is kept with it (SQLite's at CREATE TABLE: a DEFAULT that is not
+// constant, a CHECK with a parameter or an unknown column, ERROR;
+// UNSUPPORTED outside the subset); the result fails only if `sql` is not a
+// CREATE TABLE.
+Result<std::shared_ptr<const TableConstraints>> bind_table_constraints(std::string_view sql, const BindTable& table);
+
 // Binds `statement`, parsed from `sql`. BEGIN, COMMIT, ROLLBACK, CREATE
 // TABLE and DROP TABLE have nothing to bind (OK, only the kind is set).
 // Whether SQLite has a built-in function of that name (ASCII
@@ -201,6 +262,10 @@ struct BoundStatement {
 // those sqlio implements (coalesce, registered for any count from 2, is
 // not): what sqlite3FindFunction finds when the connection has none.
 bool is_builtin_function(std::string_view name, int arguments);
+
+// Whether `name` is a collation SQLite has built in (BINARY, NOCASE, RTRIM;
+// ASCII letters in any case).
+bool is_builtin_collation(std::string_view name);
 
 // `functions`: the connection's own functions, looked up before the
 // built-in ones (sqlite3FindFunction); none if null.

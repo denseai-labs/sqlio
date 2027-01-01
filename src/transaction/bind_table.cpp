@@ -10,8 +10,8 @@ namespace {
 
 constexpr Status kStatTable(StatusCode::kUnsupported, "the sqlite_stat tables are not supported");
 constexpr Status kGenerated(StatusCode::kUnsupported, "tables with generated columns are not supported");
-constexpr Status kConstraints(StatusCode::kUnsupported,
-                              "writing a table with CHECK, NOT NULL or ON CONFLICT constraints is not supported");
+constexpr Status kConflictClauses(StatusCode::kUnsupported, "writing a table with ON CONFLICT clauses is not supported");
+constexpr Status kConstraintExpressions(StatusCode::kUnsupported, "a CHECK of the table is not supported");
 constexpr Status kWithoutRowid(StatusCode::kUnsupported, "WITHOUT ROWID and STRICT tables are not supported");
 
 bool is_stat_table(const std::string& name) {
@@ -28,24 +28,30 @@ Result<std::optional<sql::BindTable>> bind_table(Database& db, Transaction& txn,
   return std::optional<sql::BindTable>(bind_table_of(*resolved.value()));
 }
 
-sql::BindTable bind_table_of(const ResolvedTable& r) {
-  const schemadef::TableSchema& schema = *r.schema;
+sql::BindTable bind_table_of_schema(const schemadef::TableSchema& schema) {
   sql::BindTable t;
-  t.name = r.entry.name;
+  t.name = schema.name;
   t.rowid_alias = schema.rowid_alias;
   t.autoincrement = schema.autoincrement;
-  t.schema_table = r.entry.root_page == 1;
-  bool not_null = false;
-  bool generated = false;
-  for (std::size_t i = 0; i < schema.columns.size(); ++i) {
-    const schemadef::ColumnSchema& c = schema.columns[i];
+  for (const schemadef::ColumnSchema& c : schema.columns) {
     sql::BindColumn column;
     column.name = c.name;
     column.affinity = c.affinity;
     column.collation = c.collation;
     column.has_default = c.has_default;
+    column.not_null = c.not_null;
     t.columns.push_back(std::move(column));
-    if (c.not_null && static_cast<int>(i) != schema.rowid_alias) not_null = true;
+  }
+  return t;
+}
+
+sql::BindTable bind_table_of(const ResolvedTable& r) {
+  const schemadef::TableSchema& schema = *r.schema;
+  sql::BindTable t = bind_table_of_schema(schema);
+  t.name = r.entry.name;
+  t.schema_table = r.entry.root_page == 1;
+  bool generated = false;
+  for (const schemadef::ColumnSchema& c : schema.columns) {
     if (c.generated != schemadef::Generated::kNo) generated = true;
   }
   if (!t.schema_table) {
@@ -60,7 +66,12 @@ sql::BindTable bind_table_of(const ResolvedTable& r) {
       t.unusable = kGenerated;
     }
   }
-  if (schema.has_check || schema.has_conflict_clause || not_null) t.unwritable = kConstraints;
+  if (schema.has_conflict_clause) {
+    t.unwritable = kConflictClauses;
+  } else if (!r.constraints_status.ok() || (r.constraints != nullptr && !r.constraints->checks_status.ok())) {
+    t.unwritable = kConstraintExpressions;  // a CHECK outside the subset, which cannot be skipped
+  }
+  t.constraints = r.constraints;
   t.read_only = r.write_status;
   return t;
 }

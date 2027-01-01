@@ -141,7 +141,9 @@ struct ColumnDefinition {
   ExprId default_value = kNoExpr;  // DEFAULT term, -term, +term, (expr) or a name (a string); kNoExpr for (expr) in ParseMode::kSchema
   bool has_collation = false;
   std::string collation;
+  bool collation_first = false;    // COLLATE written before the DEFAULT (SQLite checks each as it parses)
   std::vector<ExprId> checks;      // kNoExpr each in ParseMode::kSchema, which passes over them
+  std::vector<Span> check_texts;   // what each CHECK's parentheses hold
   bool references = false;         // REFERENCES (a foreign key)
   std::vector<ForeignKeyClause> foreign_keys;  // each REFERENCES, in the order written
   // The DEFAULT's text as sqlite3AddDefaultValue keeps it (before
@@ -152,7 +154,7 @@ struct ColumnDefinition {
   ExprId generated_value = kNoExpr;
   std::string generated_kind;      // the word after the expression, if any
   bool has_conflict_clause = false;  // ON CONFLICT on any of its constraints
-  bool other_constraints = false;  // CONSTRAINT names, NULL, DEFERRABLE clauses
+  bool other_constraints = false;  // DEFERRABLE clauses, which only a REFERENCES uses (CONSTRAINT names and NULL are kept by no one)
 };
 
 
@@ -161,6 +163,7 @@ struct TableConstraint {
   ConstraintKind kind = ConstraintKind::kPrimaryKey;
   std::vector<OrderingTerm> terms;   // PRIMARY KEY and UNIQUE: their sortlist
   ExprId check = kNoExpr;            // CHECK (kNoExpr in ParseMode::kSchema)
+  Span check_text;                   // CHECK: what its parentheses hold
   std::vector<std::string> columns;  // FOREIGN KEY: its columns
   ForeignKeyClause foreign_key;      // FOREIGN KEY: what it references
   bool autoincrement = false;        // PRIMARY KEY (... AUTOINCREMENT)

@@ -32,7 +32,8 @@ bool is_space_char(unsigned char c) { return c == ' ' || (c >= '\t' && c <= '\r'
 bool is_m4_function(const std::string& lower) {
   static const char* const kNames[] = {"abs",     "length", "lower",  "upper",     "coalesce",
                                        "ifnull",  "nullif", "typeof", "substr",    "substring",
-                                       "round",   "quote",  "sqlite_compileoption_used", "like"};
+                                       "round",   "quote",  "sqlite_compileoption_used", "like",
+                                       "current_date", "current_time", "current_timestamp"};
   for (const char* name : kNames) {
     if (lower == name) return true;
   }
@@ -46,6 +47,7 @@ bool m4_function_takes(const std::string& lower, std::size_t n) {
   if (lower == "ifnull" || lower == "nullif") return n == 2;
   if (lower == "substr" || lower == "substring" || lower == "like") return n == 2 || n == 3;
   if (lower == "round") return n == 1 || n == 2;
+  if (lower == "current_date" || lower == "current_time" || lower == "current_timestamp") return n == 0;
   return n == 1;
 }
 
@@ -773,10 +775,6 @@ class Parser {
         unsupported("RAISE is not supported");
         return kNoExpr;
       case Tk::kCtimeKw:
-        if (mode_ == ParseMode::kStatement) {
-          unsupported("CURRENT_DATE, CURRENT_TIME and CURRENT_TIMESTAMP are not supported");
-          return kNoExpr;
-        }
         return current_time(start);
       case Tk::kNot: {
         advance();
@@ -1558,19 +1556,17 @@ class Parser {
     for (;;) {
       if (failed_ || tok_.end) break;
       switch (tok_.type) {
-        case Tk::kConstraint: {
+        case Tk::kConstraint: {  // a name, which only SQLite's messages use
           advance();
           std::string ignored;
           if (!name(&ignored)) return false;
-          column.other_constraints = true;
           continue;
         }
         case Tk::kDefault:
           if (!default_value(&column)) return false;
           continue;
-        case Tk::kNull:
+        case Tk::kNull:  // NULL: no constraint at all
           advance();
-          column.other_constraints = true;
           if (!conflict_clause(&column.has_conflict_clause)) return false;
           continue;
         case Tk::kNot:
@@ -1608,9 +1604,13 @@ class Parser {
         case Tk::kCheck: {
           advance();
           if (!expect(Tk::kLp)) return false;
+          const std::uint32_t start = tok_.offset;
           const ExprId check = constraint_expression();
-          if (failed_ || !expect(Tk::kRp)) return false;
+          if (failed_) return false;
+          const Span text{start, tok_.offset - start};
+          if (!expect(Tk::kRp)) return false;
           column.checks.push_back(check);
+          column.check_texts.push_back(text);
           continue;
         }
         case Tk::kReferences:
@@ -1630,6 +1630,7 @@ class Parser {
             syntax_error();
             return false;
           }
+          if (!column.has_collation) column.collation_first = !column.has_default;
           column.has_collation = true;
           column.collation = dequote(token_text());
           advance();
@@ -1705,8 +1706,13 @@ class Parser {
         advance();
         c.kind = ConstraintKind::kCheck;
         if (!expect(Tk::kLp)) return false;
-        c.check = constraint_expression();
-        if (failed_ || !expect(Tk::kRp) || !conflict_clause(&c.has_conflict_clause)) return false;
+        {
+          const std::uint32_t start = tok_.offset;
+          c.check = constraint_expression();
+          if (failed_) return false;
+          c.check_text = Span{start, tok_.offset - start};
+        }
+        if (!expect(Tk::kRp) || !conflict_clause(&c.has_conflict_clause)) return false;
         break;
       case Tk::kForeign:
         advance();

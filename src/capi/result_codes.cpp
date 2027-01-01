@@ -15,9 +15,12 @@ int extended_code(const Status& status) noexcept {
     case StatusCode::kConstraint:
       if (status.detail() == StatusDetail::kPrimaryKey) return SQLIO_CONSTRAINT_PRIMARYKEY;
       if (status.detail() == StatusDetail::kRowid) return SQLIO_CONSTRAINT_ROWID;
+      if (status.detail() == StatusDetail::kNotNull) return SQLIO_CONSTRAINT_NOTNULL;
+      if (status.detail() == StatusDetail::kCheck) return SQLIO_CONSTRAINT_CHECK;
       return SQLIO_CONSTRAINT;
     case StatusCode::kMismatch: return SQLIO_MISMATCH;
-    case StatusCode::kError: return SQLIO_ERROR;
+    case StatusCode::kError:
+      return status.detail() == StatusDetail::kMissingCollation ? SQLIO_ERROR_MISSING_COLLSEQ : SQLIO_ERROR;
     case StatusCode::kFull: return SQLIO_FULL;
     case StatusCode::kInterrupted: return SQLIO_INTERRUPT;
     case StatusCode::kIoError: return SQLIO_IOERR;

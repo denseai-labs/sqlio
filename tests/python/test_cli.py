@@ -181,7 +181,8 @@ def test_check_reports_each_table_and_exits_with_3_when_something_is_refused(tmp
     path = tmp_path / "app.db"
     con = sqlite3.connect(path)
     con.executescript("CREATE TABLE plain(a); CREATE TABLE indexed(a, b); CREATE INDEX i ON indexed(b);"
-                      "CREATE TABLE strict_one(a, b NOT NULL DEFAULT 0)")
+                      "CREATE TABLE constrained(a, b NOT NULL DEFAULT 0 CHECK (b >= 0));"
+                      "CREATE TABLE refused_one(a CHECK (a GLOB 'x*'))")
     con.close()
     before = path.read_bytes()
     result = run("--check", str(path))
@@ -191,7 +192,8 @@ def test_check_reports_each_table_and_exits_with_3_when_something_is_refused(tmp
     assert "  file: writable" in lines
     assert "  table plain: writable" in lines
     assert any(line.startswith("  table indexed: read-only:") and "M6-5" in line for line in lines)
-    assert any(line.startswith("  table strict_one: read-only:") and "M6-4" in line for line in lines)
+    assert "  table constrained: writable" in lines  # M6-4
+    assert any(line.startswith("  table refused_one: read-only:") and "M6.5-6" in line for line in lines)
     assert path.read_bytes() == before  # nothing written
 
 
@@ -212,12 +214,12 @@ def test_check_reports_a_limited_table_and_exits_with_3(tmp_path):
 
     path = tmp_path / "limited.db"
     con = sqlite3.connect(path)
-    con.execute("CREATE TABLE t(a INTEGER PRIMARY KEY, b DEFAULT 7)")
+    con.executescript("CREATE TABLE p(id INTEGER PRIMARY KEY); CREATE TABLE t(a INTEGER PRIMARY KEY, b REFERENCES p)")
     con.close()
     result = run("--check", str(path))
     assert result.returncode == 3, result.stdout + result.stderr
-    assert any(line.startswith("  table t: limited: an INSERT leaving out a column with a DEFAULT")
-               and "(lifted by M6-4 (DEFAULT))" in line for line in result.stdout.splitlines())
+    assert any(line.startswith("  table t: limited: writing a table joined by a foreign key")
+               and "(lifted by M6-11 (foreign keys))" in line for line in result.stdout.splitlines())
 
 
 def test_check_of_a_file_whose_name_has_uri_characters(tmp_path):

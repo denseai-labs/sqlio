@@ -1,6 +1,10 @@
 #include "sql/binder.h"
 
+#include "sql/number.h"
+#include "sql/parser.h"
+
 #include <cstddef>
+#include <limits>
 #include <utility>
 
 namespace sqlio {
@@ -23,7 +27,13 @@ constexpr Status kSchemaReadOnly(StatusCode::kError, "table sqlite_master may no
 constexpr Status kNoColumnNamed(StatusCode::kError, "table has no column of that name");
 constexpr Status kValuesForTable(StatusCode::kError, "the number of values differs from the number of columns");
 constexpr Status kValuesForList(StatusCode::kError, "the number of values differs from the column list");
-constexpr Status kDefault(StatusCode::kUnsupported, "an INSERT leaving out a column with a DEFAULT is not supported");
+constexpr Status kCheckParameter(StatusCode::kError, "parameters prohibited in CHECK constraints");
+constexpr Status kNotCreateTable(StatusCode::kMisuse, "not a CREATE TABLE statement");
+constexpr Status kNotExpression(StatusCode::kUnsupported, "a CHECK or DEFAULT that is not one expression");
+constexpr Status kOwnFunction(StatusCode::kUnsupported,
+                              "a CHECK or DEFAULT of the table calls a function the connection defines");
+constexpr Status kDefaultUnsupported(StatusCode::kUnsupported,
+                                     "an INSERT leaving out a column whose DEFAULT is not supported");
 constexpr Status kCollation(StatusCode::kUnsupported, "collations other than BINARY, NOCASE and RTRIM are not supported");
 constexpr Status kHexTooBig(StatusCode::kError, "hex literal too big");
 
@@ -109,6 +119,9 @@ Function function_named(std::string_view name) {
   if (same_name(name, "upper")) return Function::kUpper;
   if (same_name(name, "quote")) return Function::kQuote;
   if (same_name(name, "sqlite_compileoption_used")) return Function::kCompileoptionUsed;
+  if (same_name(name, "current_date")) return Function::kCurrentDate;
+  if (same_name(name, "current_time")) return Function::kCurrentTime;
+  if (same_name(name, "current_timestamp")) return Function::kCurrentTimestamp;
   return Function::kNone;
 }
 
@@ -118,6 +131,7 @@ bool takes(Function f, std::size_t n) {
     case Function::kIfnull: case Function::kNullif: return n == 2;
     case Function::kSubstr: case Function::kLike: return n == 2 || n == 3;
     case Function::kRound: return n == 1 || n == 2;
+    case Function::kCurrentDate: case Function::kCurrentTime: case Function::kCurrentTimestamp: return n == 0;
     default: return n == 1;
   }
 }
@@ -134,6 +148,93 @@ bool is_comparison(const Expr& e) {
     case Tk::kEq: case Tk::kNe: case Tk::kLt: case Tk::kLe: case Tk::kGt: case Tk::kGe: return true;
     default: return false;
   }
+}
+
+// A literal's value as sqlite3ValueFromExpr gives it, with `affinity`, its
+// sign already taken (`negative`): an integer literal (decimal or
+// hexadecimal of at most 16 significant digits, two's complement) that fits
+// 64 bits is an integer, a longer
+// one its text with the sign, which a numeric affinity converts; a REAL
+// literal its value; NUMERIC for a number when the affinity is BLOB.
+std::optional<Value> literal_default(const Expr& e, bool negative, Affinity affinity) {
+  const Affinity number = affinity == Affinity::kBlob ? Affinity::kNumeric : affinity;
+  switch (e.kind) {
+    case ExprKind::kInteger: {
+      std::int64_t v = 0;
+      bool fits = true;
+      if (is_hex(e.text)) {
+        std::size_t first = 2;  // more than 16 significant digits do not fit: the text
+        while (first < e.text.size() && e.text[first] == '0') ++first;
+        fits = e.text.size() - first <= 16;
+        std::uint64_t u = 0;
+        for (std::size_t i = first; i < e.text.size() && fits; ++i) {
+          const char c = lower_ascii(e.text[i]);
+          u = u * 16 + static_cast<std::uint64_t>(c <= '9' ? c - '0' : c - 'a' + 10);
+        }
+        v = static_cast<std::int64_t>(u);
+      } else {
+        fits = text_to_int64(e.text, &v) == IntParse::kOk;
+      }
+      if (fits) return apply_column_affinity(negative ? negate(Value::of_integer(v)) : Value::of_integer(v), number);
+      return apply_column_affinity(Value::of_text((negative ? "-" : "") + e.text), number);
+    }
+    case ExprKind::kFloat: {
+      const double r = text_to_real(e.text).value;
+      return apply_column_affinity(Value::of_real(negative ? -r : r), number);
+    }
+    case ExprKind::kString:
+      return apply_column_affinity(Value::of_text(e.text), affinity);
+    case ExprKind::kNull:
+      return Value::null();
+    case ExprKind::kBlob: {
+      std::string bytes;
+      for (std::size_t i = 0; i + 1 < e.text.size(); i += 2) {
+        const auto digit = [](char c) { return c <= '9' ? c - '0' : (lower_ascii(c) - 'a' + 10); };
+        bytes.push_back(static_cast<char>(digit(e.text[i]) * 16 + digit(e.text[i + 1])));
+      }
+      return Value::of_blob(std::move(bytes));
+    }
+    case ExprKind::kId:
+      if (e.quoted || !(same_name(e.text, "true") || same_name(e.text, "false"))) return std::nullopt;
+      return apply_column_affinity(Value::of_integer(same_name(e.text, "true") ? 1 : 0), affinity);
+    default:
+      return std::nullopt;
+  }
+}
+
+// sqlite3ValueFromExpr of a DEFAULT's program, with the column's affinity
+// (as SQLite 3.55.0 reads it back for rows older than the column, checked
+// against it): unary + passed over; CAST(x AS type) x with the type's
+// affinity, cast, then `affinity`; a unary - of a number literal in one
+// step, of anything else its operand's value made a number and negated;
+// literals, TRUE and FALSE.
+// Nothing for other shapes, which give no value (NULL).
+std::optional<Value> value_from_expr(const Statement& st, ExprId id, Affinity affinity) {
+  const auto node = [&st](ExprId i) -> const Expr& { return st.exprs[static_cast<std::size_t>(i)]; };
+  while (node(id).kind == ExprKind::kUnary && node(id).op == Tk::kPlus) id = node(id).left;
+  const Expr& e = node(id);
+  if (e.kind == ExprKind::kCast) {
+    const Affinity to = affinity_of_type(e.text);
+    const std::optional<Value> v = value_from_expr(st, e.left, to);
+    if (!v) return std::nullopt;
+    return apply_column_affinity(cast(*v, to), affinity);
+  }
+  if (e.kind == ExprKind::kUnary && e.op == Tk::kMinus) {
+    // A number literal in one step, but a hexadecimal one over 32 bits
+    // (sqlite3ValueFromExpr's EP_IntValue test); anything else, that one
+    // included, negated as OP_Negate would (a number made of it, NULL
+    // staying NULL).
+    const Expr& operand = node(e.left);
+    std::int64_t small = 0;
+    if (operand.kind == ExprKind::kFloat ||
+        (operand.kind == ExprKind::kInteger && (!is_hex(operand.text) || int32_literal(operand.text, &small)))) {
+      return literal_default(operand, true, affinity);
+    }
+    const std::optional<Value> inner = value_from_expr(st, e.left, affinity);
+    if (!inner) return std::nullopt;
+    return apply_column_affinity(negate(*inner), affinity);
+  }
+  return literal_default(e, false, affinity);
 }
 
 // The names an expression may see (SQLite's NameContext).
@@ -168,6 +269,43 @@ class Binder {
     return std::move(out_);
   }
 
+  // st_ as a DEFAULT's program (`SELECT expr`): constant (no column, no
+  // parameter: sqlite3ExprIsConstantOrFunction), then bound without a table.
+  Status bind_default(ExprId root) {
+    for (const ExprId id : subtree(root)) {
+      const Expr& e = node(id);
+      const bool boolean = e.kind == ExprKind::kId && (e.true_false || (!e.quoted && (same_name(e.text, "true") ||
+                                                                                        same_name(e.text, "false"))));
+      if ((e.kind == ExprKind::kId && !boolean) || e.kind == ExprKind::kDot || e.kind == ExprKind::kVariable) {
+        return kDefaultNotConstant;
+      }
+    }
+    return bind_expr(root, Scope{});
+  }
+
+  // st_ as a CHECK's program: no parameter, the names `table`'s; what it
+  // reads into `check`.
+  Status bind_check(ExprId root, const BindTable& table, TableConstraints::Check* check) {
+    const std::vector<ExprId> nodes = subtree(root);
+    for (const ExprId id : nodes) {
+      if (node(id).kind == ExprKind::kVariable) return kCheckParameter;
+    }
+    table_of_ = &table;
+    TableName name;
+    name.name = table.name;
+    const Status s = bind_expr(root, scope_of(&table, name));
+    if (!s.ok()) return s;
+    check->columns.assign(table.columns.size(), false);
+    for (const ExprId id : nodes) {
+      const BoundExpr& b = bound(id);
+      if (b.ref == Ref::kColumn) check->columns[static_cast<std::size_t>(b.column)] = true;
+      if (b.ref == Ref::kRowid) check->rowid = true;
+    }
+    return Status::Ok();
+  }
+
+  BoundStatement take() { return std::move(out_); }
+
  private:
   const Expr& node(ExprId id) const { return st_.exprs[static_cast<std::size_t>(id)]; }
   BoundExpr& bound(ExprId id) { return out_.exprs[static_cast<std::size_t>(id)]; }
@@ -190,11 +328,20 @@ class Binder {
     return t;
   }
 
-  // INSERT, UPDATE, DELETE: as sqlite3IsReadOnly, then the caller's refusal.
-  static Status writable(const BindTable& t, bool delete_only) {
+  // INSERT, UPDATE, DELETE: as sqlite3IsReadOnly, then the caller's refusal;
+  // INSERT and UPDATE also when the table's CHECK and DEFAULT programs,
+  // bound to the built-in functions, call one the connection defines or
+  // removed (SQLite would call the connection's).
+  Status writable(const BindTable& t, bool delete_only) const {
     if (t.schema_table) return kSchemaReadOnly;
     if (!t.read_only.ok()) return t.read_only;
-    if (!delete_only && !t.unwritable.ok()) return t.unwritable;
+    if (delete_only) return Status::Ok();
+    if (!t.unwritable.ok()) return t.unwritable;
+    if (t.constraints != nullptr && functions_ != nullptr) {
+      for (const std::string& name : t.constraints->functions) {
+        if (functions_->has_name(name)) return kOwnFunction;
+      }
+    }
     return Status::Ok();
   }
 
@@ -238,6 +385,24 @@ class Binder {
   }
 
   // --- Expressions ----------------------------------------------------------------------------
+
+  // The nodes under `root`, itself included, parents before children.
+  std::vector<ExprId> subtree(ExprId root) const {
+    std::vector<ExprId> nodes;
+    std::vector<ExprId> todo{root};
+    while (!todo.empty()) {
+      const ExprId id = todo.back();
+      todo.pop_back();
+      nodes.push_back(id);
+      const Expr& e = node(id);
+      for (auto it = e.list.rbegin(); it != e.list.rend(); ++it) {
+        if (*it != kNoExpr) todo.push_back(*it);
+      }
+      if (e.right != kNoExpr) todo.push_back(e.right);
+      if (e.left != kNoExpr) todo.push_back(e.left);
+    }
+    return nodes;
+  }
 
   // Resolves every name under `root` in `scope` and checks functions and
   // collations; then gives each node its types.
@@ -685,9 +850,12 @@ class Binder {
       rowid_place = out.table.rowid_alias;
     }
     if (ins.has_columns && values != ins.columns.size()) return kValuesForList;
-    for (std::size_t j = 0; j < columns; ++j) {
-      if (place[j] < 0 && out.table.columns[j].has_default) {
-        if (static_cast<std::int32_t>(j) != out.table.rowid_alias || rowid_place < 0) return kDefault;
+    if (out.table.constraints != nullptr) {
+      for (std::size_t j = 0; j < columns; ++j) {
+        const Status& s = out.table.constraints->default_status[j];
+        if (place[j] < 0 && static_cast<std::int32_t>(j) != out.table.rowid_alias && !s.ok()) {
+          return s.code() == StatusCode::kUnsupported ? kDefaultUnsupported : s;  // SQLite's error, at the INSERT
+        }
       }
     }
     out.column_values = std::move(place);
@@ -754,6 +922,112 @@ class Binder {
 
 bool is_builtin_function(std::string_view name, int arguments) {
   return builtin_takes_exactly(function_named(name), arguments);
+}
+
+bool is_builtin_collation(std::string_view name) { return collation_named(name).has_value(); }
+
+namespace {
+
+// `text`, one expression as `SELECT expr`, parsed as a program.
+Status parse_program(const std::string& text, TableConstraints::Program* p) {
+  ParseResult parsed = parse_statement(text);
+  if (!parsed.status.ok()) return parsed.status;
+  const Select& s = parsed.statement.select;
+  if (!parsed.has_statement || parsed.tail != text.size() || parsed.statement.kind != StatementKind::kSelect ||
+      s.has_from || s.columns.size() != 1 || s.columns[0].kind != ResultColumn::Kind::kExpr || s.where != kNoExpr ||
+      !s.order_by.empty() || s.limit != kNoExpr) {
+    return kNotExpression;
+  }
+  p->root = s.columns[0].expr;
+  p->statement = std::move(parsed.statement);
+  return Status::Ok();
+}
+
+std::string quoted_string(const std::string& value) {
+  std::string out = "'";
+  for (const char c : value) {
+    out += c;
+    if (c == '\'') out += '\'';
+  }
+  return out + "'";
+}
+
+}  // namespace
+
+Result<std::shared_ptr<const TableConstraints>> bind_table_constraints(std::string_view sql, const BindTable& table) {
+  const ParseResult parsed = parse_statement(sql, ParseLimits{}, ParseMode::kSchema);
+  if (!parsed.status.ok()) return parsed.status;
+  if (!parsed.has_statement || parsed.statement.kind != StatementKind::kCreateTable) return kNotCreateTable;
+  const CreateTable& ct = parsed.statement.create_table;
+  const auto text_of = [sql](Span span) { return std::string(sql.substr(span.offset, span.length)); };
+  const TableLookup no_tables = [](const std::string&) { return Result<std::optional<BindTable>>(std::optional<BindTable>()); };
+  auto out = std::make_shared<TableConstraints>();
+  const std::size_t n = table.columns.size();
+  out->defaults.assign(n, -1);
+  out->default_status.assign(n, Status::Ok());
+  out->stored_defaults.assign(n, Value::null());
+  // Adds a bound program, and the functions it calls.
+  const auto keep = [&out](TableConstraints::Program p) {
+    for (const Expr& e : p.statement.exprs) {
+      if (e.kind != ExprKind::kFunction && e.kind != ExprKind::kLike) continue;
+      std::string name = e.text;
+      for (char& c : name) c = lower_ascii(c);
+      bool seen = false;
+      for (const std::string& f : out->functions) seen = seen || f == name;
+      if (!seen) out->functions.push_back(std::move(name));
+    }
+    out->programs.push_back(std::move(p));
+    return static_cast<std::int32_t>(out->programs.size() - 1);
+  };
+  for (std::size_t j = 0; j < n && j < ct.columns.size(); ++j) {
+    const ColumnDefinition& c = ct.columns[j];
+    if (!c.has_default) continue;
+    // DEFAULT (expr) keeps what its parentheses hold; a term its token
+    // (a sign included); a name is the string of its text, and TRUE or
+    // FALSE a boolean (parse.y's ccons: sqlite3ExprIdToTrueFalse).
+    std::string text;
+    if (c.default_value == kNoExpr) {
+      text = "(" + text_of(c.default_text) + ")";
+    } else {
+      const Expr& e = parsed.statement.exprs[static_cast<std::size_t>(c.default_value)];
+      text = e.kind != ExprKind::kString ? text_of(c.default_text) : e.true_false ? e.text : quoted_string(e.text);
+    }
+    text = "SELECT " + text;
+    TableConstraints::Program p;
+    Status status = parse_program(text, &p);
+    if (status.ok()) {
+      const std::optional<Value> stored = value_from_expr(p.statement, p.root, table.columns[j].affinity);
+      if (stored) out->stored_defaults[j] = *stored;
+      Binder binder(p.statement, text, no_tables, BindLimits{}, nullptr);
+      status = binder.bind_default(p.root);
+      if (status.ok()) p.bound = binder.take();
+    }
+    out->default_status[j] = status;
+    if (status.ok()) out->defaults[j] = keep(std::move(p));  // (the INTEGER PRIMARY KEY's is never evaluated)
+  }
+  std::vector<Span> checks;
+  for (const ColumnDefinition& c : ct.columns) checks.insert(checks.end(), c.check_texts.begin(), c.check_texts.end());
+  for (const TableConstraint& c : ct.constraints) {
+    if (c.kind == ConstraintKind::kCheck) checks.push_back(c.check_text);
+  }
+  for (const Span span : checks) {
+    const std::string text = "SELECT " + text_of(span);
+    TableConstraints::Program p;
+    TableConstraints::Check check;
+    Status status = parse_program(text, &p);
+    if (status.ok()) {
+      Binder binder(p.statement, text, no_tables, BindLimits{}, nullptr);
+      status = binder.bind_check(p.root, table, &check);
+      if (status.ok()) p.bound = binder.take();
+    }
+    if (!status.ok()) {
+      out->checks_status = status;
+      break;
+    }
+    check.program = static_cast<std::size_t>(keep(std::move(p)));
+    out->checks.push_back(std::move(check));
+  }
+  return std::shared_ptr<const TableConstraints>(std::move(out));
 }
 
 Result<BoundStatement> bind_statement(const Statement& statement, std::string_view sql, const TableLookup& lookup,

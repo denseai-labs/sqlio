@@ -4,6 +4,7 @@
 #include "storage/btree_write.h"
 #include "storage/durable_table.h"
 #include "storage/schema.h"
+#include "transaction/bind_table.h"
 #include "transaction/catalog_lookup.h"
 #include "sql/parser.h"
 #include "storage/wal.h"
@@ -124,6 +125,12 @@ Result<std::optional<ResolvedTable>> Database::resolve_table(Transaction& txn, c
   Result<std::shared_ptr<const schemadef::TableSchema>> schema = schema_of(resolved.entry.sql);
   if (!schema.ok()) return schema.status();
   resolved.schema = std::move(schema).value();
+  Result<std::shared_ptr<const sql::TableConstraints>> constraints = constraints_of(resolved.entry.sql, *resolved.schema);
+  if (constraints.ok()) {
+    resolved.constraints = std::move(constraints).value();
+  } else {
+    resolved.constraints_status = constraints.status();
+  }
   if (schemadef::same_name(resolved.entry.name, "sqlite_sequence")) {
     // Also while only staged in this transaction, which has no table for it.
     resolved.table_status = Status(StatusCode::kUnsupported, "sqlite_sequence is kept by sqlio, not opened as a table");
@@ -268,7 +275,7 @@ Result<std::shared_ptr<const schemadef::TableSchema>> Database::schema_of(const 
   // leaves both as they were.
   schemas_lru_.push_front(nullptr);
   try {
-    const auto added = schemas_.emplace(sql, CachedSchema{schema, schemas_lru_.begin()}).first;
+    const auto added = schemas_.emplace(sql, CachedSchema{schema, schemas_lru_.begin(), false, nullptr, Status::Ok()}).first;
     schemas_lru_.front() = &added->first;
   } catch (...) {
     schemas_lru_.pop_front();
@@ -284,6 +291,38 @@ Result<std::shared_ptr<const schemadef::TableSchema>> Database::schema_of(const 
     schemas_.erase(oldest);
   }
   return std::shared_ptr<const schemadef::TableSchema>(std::move(schema));
+}
+
+Result<std::shared_ptr<const sql::TableConstraints>> Database::constraints_of(const std::string& sql,
+                                                                              const schemadef::TableSchema& schema) {
+  bool needed = schema.has_check;
+  for (const schemadef::ColumnSchema& c : schema.columns) needed = needed || c.has_default;
+  if (!needed) return std::shared_ptr<const sql::TableConstraints>();
+  {
+    std::lock_guard<std::mutex> guard(schemas_mutex_);
+    const auto it = schemas_.find(sql);
+    if (it != schemas_.end() && it->second.constraints_built) {
+      if (!it->second.constraints_status.ok()) return it->second.constraints_status;
+      return it->second.constraints;
+    }
+  }
+  // Built outside the lock, as schema_of parses; the first kept wins.
+  Result<std::shared_ptr<const sql::TableConstraints>> built = sql::bind_table_constraints(sql, bind_table_of_schema(schema));
+  std::lock_guard<std::mutex> guard(schemas_mutex_);
+  const auto it = schemas_.find(sql);
+  if (it != schemas_.end()) {
+    if (!it->second.constraints_built) {
+      it->second.constraints_built = true;
+      if (built.ok()) {
+        it->second.constraints = built.value();
+      } else {
+        it->second.constraints_status = built.status();
+      }
+    }
+    if (!it->second.constraints_status.ok()) return it->second.constraints_status;
+    return it->second.constraints;
+  }
+  return built;
 }
 
 std::size_t Database::cached_schemas() const {
@@ -360,18 +399,23 @@ Status Database::create_table_impl(Transaction& txn, const sql::CreateTable& cre
   }
   const Status writable = check_writable();
   if (!writable.ok()) return writable;
-  // The subset of spec §2.1: the rowid's PRIMARY KEY is the only constraint.
+  // The subset of spec §2.1: the rowid's PRIMARY KEY, NOT NULL, DEFAULT,
+  // CHECK and COLLATE (M6-4); UNIQUE, a PRIMARY KEY that is not the rowid
+  // (M6-5), foreign keys (M6-11), generated columns (M6.6-4) and ON
+  // CONFLICT (M6-10) are not.
+  const Status kUnique(StatusCode::kUnsupported, "UNIQUE constraints need an index (M6-5)");
+  const Status kForeignKeys(StatusCode::kUnsupported, "foreign keys are not supported");
+  const Status kConflictClauses(StatusCode::kUnsupported, "conflict clauses are not supported");
   for (const sql::ColumnDefinition& c : create.columns) {
-    if (c.not_null || c.unique || c.has_default || c.has_collation || !c.checks.empty() || c.references ||
-        c.generated || c.other_constraints || c.has_conflict_clause) {
-      return Status(StatusCode::kUnsupported, "column constraints other than PRIMARY KEY are not supported");
-    }
+    if (c.unique) return kUnique;
+    if (c.references) return kForeignKeys;  // (DEFERRABLE alone defers no foreign key: SQLite ignores it)
+    if (c.generated) return Status(StatusCode::kUnsupported, "generated columns are not supported");
+    if (c.has_conflict_clause) return kConflictClauses;
   }
   for (const sql::TableConstraint& c : create.constraints) {
-    if (c.kind != sql::ConstraintKind::kPrimaryKey) {
-      return Status(StatusCode::kUnsupported, "table constraints other than PRIMARY KEY are not supported");
-    }
-    if (c.has_conflict_clause) return Status(StatusCode::kUnsupported, "conflict clauses are not supported");
+    if (c.kind == sql::ConstraintKind::kUnique) return kUnique;
+    if (c.kind == sql::ConstraintKind::kForeignKey) return kForeignKeys;
+    if (c.has_conflict_clause) return kConflictClauses;
     for (const sql::OrderingTerm& term : c.terms) {
       if (term.nulls != sql::NullsOrder::kUndefined) return Status(StatusCode::kError, "unsupported use of NULLS");
     }
@@ -386,7 +430,30 @@ Status Database::create_table_impl(Transaction& txn, const sql::CreateTable& cre
   const Result<std::shared_ptr<const schemadef::TableSchema>> schema = schema_of(stored);
   if (!schema.ok()) return schema.status();  // duplicate columns, two keys, AUTOINCREMENT misplaced
   if (schema.value()->has_primary_key && schema.value()->rowid_alias < 0) {
-    return Status(StatusCode::kUnsupported, "a PRIMARY KEY that is not the rowid needs an index (M6)");
+    return Status(StatusCode::kUnsupported, "a PRIMARY KEY that is not the rowid needs an index (M6-5)");
+  }
+  // As SQLite checks them while it creates the table: column by column a
+  // DEFAULT not constant (sqlite3AddDefaultValue) and a collation there is
+  // none of (sqlite3AddCollateType), then a CHECK with a parameter or an
+  // unknown column (sqlite3EndTable): ERROR; a CHECK outside the subset
+  // UNSUPPORTED. A DEFAULT's other errors come from an INSERT that leaves
+  // its column out, as in SQLite.
+  const Result<std::shared_ptr<const sql::TableConstraints>> constraints = constraints_of(stored, *schema.value());
+  if (!constraints.ok()) return constraints.status();
+  for (std::size_t j = 0; j < create.columns.size(); ++j) {
+    const sql::ColumnDefinition& c = create.columns[j];
+    const bool bad_default = constraints.value() != nullptr &&
+                             std::string_view(constraints.value()->default_status[j].message() != nullptr
+                                                  ? constraints.value()->default_status[j].message()
+                                                  : "") == sql::kDefaultNotConstant.message();
+    const bool bad_collation = c.has_collation && !sql::is_builtin_collation(c.collation);
+    if (bad_collation && (c.collation_first || !bad_default)) {
+      return Status(StatusCode::kError, StatusDetail::kMissingCollation, "no such collation sequence");
+    }
+    if (bad_default) return sql::kDefaultNotConstant;
+  }
+  if (constraints.value() != nullptr && !constraints.value()->checks_status.ok()) {
+    return constraints.value()->checks_status;
   }
 
   if (!apply) return Status::Ok();

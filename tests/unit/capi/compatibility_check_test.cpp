@@ -71,6 +71,10 @@ std::string insert_of_every_column(sqlio_db* db, const std::string& table) {
   return "INSERT INTO " + quoted(table) + "(" + columns + ") VALUES (" + values + ")";
 }
 
+// Whether a write ran: done, or refused by the table's constraints (a NOT
+// NULL or CHECK the values break), not by sqlio.
+bool wrote(int rc) { return rc == SQLIO_DONE || rc == SQLIO_CONSTRAINT; }
+
 struct Case {
   const char* name;
   const char* schema;                           // run by SQLite
@@ -88,18 +92,35 @@ const Case kCases[] = {
      // Read, not written, until M6-5 (M6-6c); the file stays writable.
      {{"t", "read-only"}, {"u", "read-only"}, {"plain", "writable"}},
      {{"t", "M6-5 (indexes)"}, {"u", "M6-5 (indexes)"}}},
-    {"constraints", "CREATE TABLE t(a, b NOT NULL DEFAULT 0); CREATE TABLE c(a CHECK (a > 0))", true,
-     {{"t", "read-only"}, {"c", "read-only"}},
-     {{"t", "M6-4 (constraints), M6-10 (ON CONFLICT); M6-4 (DEFAULT)"},
-      {"c", "M6-4 (constraints), M6-10 (ON CONFLICT)"}}},
+    {"constraints",  // written since M6-4
+     "CREATE TABLE t(a, b NOT NULL DEFAULT 0); CREATE TABLE c(a CHECK (a > 0), CONSTRAINT k CHECK (a < 9))", true,
+     {{"t", "writable"}, {"c", "writable"}}, {{"t", ""}, {"c", ""}}},
+    {"ON CONFLICT", "CREATE TABLE t(a NOT NULL ON CONFLICT IGNORE)", true, {{"t", "read-only"}},
+     {{"t", "M6-10 (ON CONFLICT)"}}},
+    {"a CHECK outside the subset",
+     "CREATE TABLE g(a CHECK (a GLOB 'x*'), b DEFAULT 3); CREATE TABLE plain(a)", true,
+     {{"g", "read-only"}, {"plain", "writable"}}, {{"g", "M6.5-6 (built-in functions)"}}},
     {"a DEFAULT", "CREATE TABLE t(a INTEGER PRIMARY KEY, b DEFAULT 7); CREATE TABLE plain(a)", true,
-     {{"t", "limited"}, {"plain", "writable"}}, {{"t", "M6-4 (DEFAULT)"}}},
-    {"a rowid with a DEFAULT",  // its old rows are read (executor.cpp): only the INSERT is limited
+     {{"t", "writable"}, {"plain", "writable"}}, {{"t", ""}}},
+    {"a rowid with a DEFAULT",
      "CREATE TABLE t(id INTEGER PRIMARY KEY DEFAULT 1, b); INSERT INTO t VALUES (1, 2)", true,
-     {{"t", "limited"}}, {{"t", "M6-4 (DEFAULT)"}}},
-    {"a column ALTER TABLE added with a DEFAULT",
+     {{"t", "writable"}}, {{"t", ""}}},
+    {"a column ALTER TABLE added with a DEFAULT",  // its old rows read the DEFAULT
      "CREATE TABLE t(a INTEGER PRIMARY KEY); INSERT INTO t VALUES (1); ALTER TABLE t ADD COLUMN b DEFAULT 5", true,
-     {{"t", "limited"}}, {{"t", "M6-4 (DEFAULT)"}}},
+     {{"t", "writable"}}, {{"t", ""}}},
+    {"an old row's DEFAULT of a shape ADD COLUMN refuses (written through writable_schema): NULL, as in SQLite",
+     "CREATE TABLE t(a INTEGER PRIMARY KEY); INSERT INTO t VALUES (1); ALTER TABLE t ADD COLUMN b DEFAULT 5;"
+     "PRAGMA writable_schema = ON; UPDATE sqlite_master SET sql = replace(sql, 'DEFAULT 5', 'DEFAULT (2 + 3)')"
+     " WHERE name = 't'",
+     true, {{"t", "writable"}}, {{"t", ""}}},
+    {"a DEFAULT outside the subset",
+     "CREATE TABLE log(id INTEGER PRIMARY KEY, msg, created TEXT DEFAULT (datetime('now')));"
+     "CREATE TABLE k(id INTEGER PRIMARY KEY DEFAULT (hex(1)), v)",
+     true, {{"log", "limited"}, {"k", "writable"}}, {{"log", "M6.5-6 (built-in functions)"}, {"k", ""}}},
+    {"a column ALTER TABLE added with a DEFAULT, in a table whose CHECK is outside the subset",
+     "CREATE TABLE t(a INTEGER PRIMARY KEY CHECK (a GLOB '1')); INSERT INTO t VALUES (1);"
+     "ALTER TABLE t ADD COLUMN b DEFAULT 5",
+     true, {{"t", "read-only"}}, {{"t", "M6.5-6 (built-in functions)"}}},
     {"foreign keys",
      "CREATE TABLE p(id INTEGER PRIMARY KEY); CREATE TABLE c(id INTEGER PRIMARY KEY, p REFERENCES p(id));"
      "CREATE TABLE other(a)",
@@ -198,12 +219,10 @@ TEST(CompatibilityCheckTest, TheReportMatchesWhatStatementsDo) {
       if (r.type != "table") continue;
       SCOPED_TRACE(r.name);
       const bool selected = run(db, "SELECT * FROM " + quoted(r.name)) == SQLIO_DONE;
-      if (r.reason.find("a row without a value for a column with a DEFAULT") == std::string::npos) {
-        EXPECT_EQ(selected, r.access != "unreadable") << r.reason;
-      }
+      EXPECT_EQ(selected, r.access != "unreadable") << r.reason;
       ASSERT_EQ(run(db, "BEGIN"), SQLIO_DONE);
       const int inserted = run(db, "INSERT INTO " + quoted(r.name) + " DEFAULT VALUES");
-      EXPECT_EQ(inserted == SQLIO_DONE, r.access == "writable") << r.reason << " (" << inserted << ")";
+      EXPECT_EQ(wrote(inserted), r.access == "writable") << r.reason << " (" << inserted << ")";
       ASSERT_EQ(run(db, "ROLLBACK"), SQLIO_DONE);
     }
     // What a limited table still does, and a read-only one does not.
@@ -214,7 +233,7 @@ TEST(CompatibilityCheckTest, TheReportMatchesWhatStatementsDo) {
       const std::string insert = insert_of_every_column(db, r.name);
       ASSERT_EQ(run(db, "BEGIN"), SQLIO_DONE);
       const int inserted = run(db, insert);
-      EXPECT_EQ(inserted == SQLIO_DONE, r.access == "writable" || r.access == "limited")
+      EXPECT_EQ(wrote(inserted), r.access == "writable" || r.access == "limited")
           << insert << ": " << r.reason << " (" << inserted << ")";
       ASSERT_EQ(run(db, "ROLLBACK"), SQLIO_DONE);
     }
@@ -231,6 +250,30 @@ bool exists(const std::string& path) { return std::ifstream(path, std::ios::bina
 
 // The check writes nothing: the file is the same bytes after it, through a
 // read-only connection as the CLI opens it.
+// A DEFAULT SQLite refuses too (its INSERT fails alike on both) is no limit
+// of sqlio's: the table is writable.
+TEST(CompatibilityCheckTest, ADefaultSqliteRefusesTooIsNoLimit) {
+  TempDir dir;
+  const std::string path = dir.file("e.db");
+  sqlite3* theirs = nullptr;
+  ASSERT_EQ(sqlite3_open(path.c_str(), &theirs), SQLITE_OK);
+  ASSERT_EQ(sqlite3_exec(theirs, "CREATE TABLE e(a, b DEFAULT (abs(1, 2)))", nullptr, nullptr, nullptr), SQLITE_OK);
+  EXPECT_NE(sqlite3_exec(theirs, "INSERT INTO e(a) VALUES (1)", nullptr, nullptr, nullptr), SQLITE_OK);
+  sqlite3_close(theirs);
+  sqlio_db* db = nullptr;
+  ASSERT_EQ(sqlio_open_v2(path.c_str(), &db, SQLIO_OPEN_READWRITE, nullptr), SQLIO_OK);
+  bool found = false;
+  for (const Row& r : report(db)) {
+    if (r.name != "e") continue;
+    found = true;
+    EXPECT_EQ(r.access, "writable") << r.reason;
+  }
+  EXPECT_TRUE(found);
+  EXPECT_EQ(run(db, "INSERT INTO e(a) VALUES (1)"), SQLIO_ERROR);
+  EXPECT_EQ(run(db, "INSERT INTO e(a, b) VALUES (1, 2)"), SQLIO_DONE);
+  sqlio_close(db);
+}
+
 TEST(CompatibilityCheckTest, ItWritesNothing) {
   TempDir dir;
   const std::string path = dir.file("untouched.db");
