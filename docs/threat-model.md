@@ -4,7 +4,7 @@
 
 ## What we protect
 
-Committed data (integrity and durability), the host process (memory safety, availability), and information in the database (no leaks through logs or errors).
+Committed data (integrity and durability), the host process (memory safety, availability), and information in the database (no leaks through logs; none through error messages in safe mode, from M6.6-1).
 
 ## Trust boundaries and assumptions
 
@@ -25,7 +25,7 @@ Committed data (integrity and durability), the host process (memory safety, avai
 | T5 | Another process (or local user) holds the lock file, blocking the database | Open fails with `BUSY_TIMEOUT` after the configured timeout, never waits forever; lock file created with the same permissions as the database | Process-lock tests (M3) |
 | T6 | A forked or spawned child inherits handles and keeps the lock or writes the WAL | Non-inheritable handles; I/O-free close path after `fork()` (architecture §7) | Fork tests on POSIX (M3) |
 | T7 | Sidecar files (WAL, lock) created with wider permissions than the database expose data | Create sidecars with the main file's permissions | Permission tests (M3) |
-| T8 | Logs or error messages leak data or secrets | `Status` messages carry no user data; SQL text not logged by default (NFR-SEC-03) | Unit tests on messages, review checklist |
+| T8 | Logs or error messages leak data or secrets | `Status` messages carry no user data; SQL text not logged by default (NFR-SEC-03). From M6.6-1 error messages are SQLite's by default (names and values, as SQLite gives them): the same disclosure as SQLite's, which follows from the owner's decision to keep fixed texts as an option (ADR-0013's amendment); a per-connection safe mode keeps fixed texts, for applications that handle secrets | Unit tests on messages, review checklist |
 | T9 | Loading native code through SQL | No extension loading, no `load_extension` (spec §10); the C ABI exports no such function | Matrix entry ❌; `SubsetTest` (`SELECT load_extension(...)` is UNSUPPORTED); CTest `CApi.ExportsOnlyTheCApi` |
 | T10 | Ambiguous commit outcome reported as success or rollback | `COMMIT_OUTCOME_UNKNOWN`; read-only-until-reopen state (architecture §2) | Crash injection (M3) |
 | T11 | A C caller misuses handles (a statement after its connection closed, a connection from two threads at once, a NULL handle) and corrupts state | Every C ABI entry checks for NULL handles and the calling thread (a freed handle cannot be detected, as in SQLite); `close` refuses while statements live, `close_v2` defers; `SQLITE_MISUSE` otherwise (ADR-0010) | `CApiThreadTest.ASecondThreadOnAConnectionIsMisuse`, `CApiTest.CloseV2WaitsForTheLastStatement`, the C99 consumer test `CApi.FromC` |

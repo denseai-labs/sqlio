@@ -1,6 +1,6 @@
 # ADR-0013: Compatibility strategy — measured per area, ordered by real applications, Django first
 
-**Status:** Accepted (2026-12-25, the owner), with M6.5 placed right after Gate M6b. **Requirements:** FR-SQL-05, FR-FMT-05, FR-API-01, FR-PY-01, FR-DJ-01, CON-08, CON-10, CON-11, FR-SQL-06 (added with it). **Spec:** §1.1 (compatibility policy), §1.2 (success criteria), §2 (non-goals), §12 (milestones); builds on [ADR-0007](0007-sqlite-format-3-compatibility.md), [ADR-0008](0008-sqlite-api-equivalents-and-exclusive-transactions.md), [ADR-0009](0009-conformance-and-concurrency-test-toolset.md), [ADR-0012](0012-django-backend.md).
+**Status:** Accepted (2026-12-25, the owner), with M6.5 placed right after Gate M6b. **Amended** 2027-01-01 by the owner: the goal is full compatibility with SQLite, except the differences listed in the amendment below as inherent to concurrent writers. **Requirements:** FR-SQL-05, FR-FMT-05, FR-API-01, FR-PY-01, FR-DJ-01, CON-08, CON-10, CON-11, FR-SQL-06 (added with it). **Spec:** §1.1 (compatibility policy), §1.2 (success criteria), §2 (non-goals), §12 (milestones); builds on [ADR-0007](0007-sqlite-format-3-compatibility.md), [ADR-0008](0008-sqlite-api-equivalents-and-exclusive-transactions.md), [ADR-0009](0009-conformance-and-concurrency-test-toolset.md), [ADR-0012](0012-django-backend.md).
 
 ## Context
 
@@ -42,13 +42,13 @@ Where sqlio stands at sqlio 0.0.2 (main `d5d4941`, 2026-12-25):
   - a reader of a table dropped after its snapshot gets `SNAPSHOT_TOO_OLD` (the owner's option В, 2026-12-21);
   - the parser nests at most 200 levels.
 
-  So "100% compatible" cannot be true in the behavioural area by design. As one number it would also be unmeasurable, because the areas move independently. Every compatibility statement needs evidence (CON-10).
+  So "100% compatible" cannot be true in the behavioural area by design (superseded by the amendment below: only the differences of its point 2 are by design). As one number it would also be unmeasurable, because the areas move independently. Every compatibility statement needs evidence (CON-10).
 
 ## Options considered
 
 **A. Full parity with SQLite, feature by feature.** Work through SQLite's SQL, PRAGMAs, C API and behaviour as SQLite's documentation lists them.
 - Advantages: nothing is left out by choice.
-- Costs: years before any given application runs, because its needs are scattered through the list. The intentional differences make the end state false anyway.
+- Costs: years before any given application runs, because its needs are scattered through the list. The intentional differences make the end state false anyway (see the amendment below: full compatibility is now the goal, reached in option D's order).
 
 **B. The status quo.** Django is the only target, everything else is left to spec §12's M9, and the matrix shows only features.
 - Advantages: no new work, and M7 and M8 come sooner.
@@ -64,7 +64,7 @@ Where sqlio stands at sqlio 0.0.2 (main `d5d4941`, 2026-12-25):
 
 ## Decision
 
-Option D orders the work and option C measures it. Option A is rejected as a goal: sqlio is "SQLite-compatible within the documented subset and the documented differences", never "100% compatible" or an unqualified "drop-in". Option B is rejected because it leaves the question with no measure and the next work with no order.
+Option D orders the work and option C measures it. Option A is rejected as a way of ordering the work. (As first accepted, it was rejected as a goal too: sqlio was to be "SQLite-compatible within the documented subset and the documented differences". The amendment of 2027-01-01 below makes full compatibility the goal, with only the differences inherent to concurrent writers left; claims still never say "100% compatible" or an unqualified "drop-in" before the scorecard shows it.) Option B is rejected because it leaves the question with no measure and the next work with no order.
 
 **1. Areas, each with its own target and measure:**
 
@@ -112,9 +112,33 @@ A new requirement, **FR-SQL-06** (accepted with this ADR), states this scope: vi
 
 **Placement and its cost.** By CON-11 a milestone starts only after the previous gate passes. M6.5 before M7 therefore delays M7, the scaling benchmarks and the product's purpose, and M8, multi-worker Django, by its own length. The alternative is M6.5 after M8: scaling and multi-process access first, then SQL breadth. The owner placed it right after Gate M6b when accepting this ADR (2026-12-25), so the gap between "Django runs" and "other applications run" stays short, accepting the delay to M7 and M8; milestones were inserted the same way for M4.5 (2026-12-23) and M10 (2026-12-21).
 
-**6. What stays out.** FTS5, R*Tree, other virtual tables and `load_extension` stay out (ADR-0008's "not provided", NFR-SEC-01; spec §2 lists them as initial non-goals). The intentional differences that follow from concurrent writers stay. The deliberate choices among the differences stay until the owner changes the decision that made them. Multi-process access stays in M8.
+**6. What stays out** (as first accepted; the amendment below plans these, and keeps only its point 2's differences). FTS5, R*Tree, other virtual tables and `load_extension` stay out (ADR-0008's "not provided", NFR-SEC-01; spec §2 lists them as initial non-goals). The intentional differences that follow from concurrent writers stay. The deliberate choices among the differences stay until the owner changes the decision that made them. Multi-process access stays in M8.
 
 **7. Claims follow the scorecard.** The README, the PyPI description and release notes describe compatibility with the scorecard's numbers and the matrix, never as "100%" or an unqualified "drop-in" (CON-10).
+
+## Amendment (2027-01-01): full compatibility as the goal
+
+After M6-6b the owner found the context's conclusion, that "100% compatible" cannot be true by design, at odds with the project's aim, and decided points 1 to 4 below. Points 5 and 6 are proposals recorded for the owner's decision.
+
+**1. The goal is full compatibility with SQLite**, in every area of point 1, not compatibility within a subset. The order of the work stays as decided (option D: by real applications' censuses; option C measures it), and so does the rule that claims follow the scorecard (point 7, CON-10). This supersedes the context's conclusion above and option A's "the end state false anyway".
+
+**2. Only these differences are by design**, because they come from the product's purpose, concurrent writers under optimistic transactions (ADR-0001), and removing them would remove that purpose:
+
+- a commit can fail with a conflict (`SQLITE_BUSY_SNAPSHOT`), where SQLite, with one writer, makes the other wait;
+- new rowids come from a per-table counter outside validation, so concurrent inserts do not conflict;
+- two concurrent transactions that each create the first AUTOINCREMENT table of a database conflict, since `sqlite_sequence` comes with it.
+
+The first and third show only when transactions run at the same time. The counter also shows with one connection: after a rollback, a retry or the deletion of the highest row, the next rowid is higher than SQLite's `max(rowid) + 1`. Whether that single-connection effect is accepted with the counter or is a gap to close (SQLite's rule where no other writer is active) is an open question for the owner.
+
+**3. Every other difference is a gap, with a task that closes it.** That includes the deliberate choices of the context above and the other entries of SQL spec §9 and of the matrix's differences table. Some have tasks already: multi-process access between sqlio processes (M8, which also decides how a file is shared with SQLite), `SQLITE_LOCKED` for DROP TABLE (M6-13), views and triggers (M6.5); the roadmap's M6.6 takes the rest, and M6-14's marking (point 2) names each one's task. Entries of SQL spec §9 that are not differences of behaviour (what the tests do not compare, what SQLite leaves undefined) are marked so, not as gaps. Open questions for the owner: whether the hooks' split into a pre-validation hook and a post-commit notification (which M9 builds, ADR-0008) comes from optimistic commit and so belongs to point 2, or is a gap no task yet closes; and whether an unknown PRAGMA is ignored as in SQLite, which FR-SQL-04 now forbids.
+
+**4. Safety becomes an option, not the default.** By default sqlio's error messages are SQLite's: they name tables, columns and values as SQLite's do. A *safe mode*, chosen per connection, keeps today's fixed texts without names or values (threat model T8); applications that handle secrets turn it on. The default therefore discloses in its messages what SQLite's disclose, which follows from the owner's decision to keep the fixed texts as an option. M6.6-1 proposes its exact scope and the way it is chosen (an open flag or configuration call in the C ABI, an argument of `connect` in Python) for the owner's approval. Nothing else changes by this point: FR-SQL-04 holds in both modes (an unsupported construct fails with `UNSUPPORTED`; nothing is approximated), and NFR-SEC-03, about logs, is unchanged.
+
+**5. What point 6 kept out gets a plan.** The owner decided tasks for `WITHOUT ROWID` tables, `STRICT` tables and UTF-16 databases, and for virtual tables and FTS5 later. Proposed with them, for the owner's confirmation: generated columns; partial indexes and indexes on expressions (ADR-0011 left them out); auto-vacuum, incremental vacuum and reserved bytes per page; R*Tree; extension loading; the `sqlite3_*` symbol layer, so that bindings written for SQLite link against sqlio (spec §1.1's "later optional compatibility project"). Virtual tables, FTS5, R*Tree and extension loading each need an ADR of their own on security first: until those are accepted, NFR-SEC-01, spec §2 and §10 and threat model T9 stand as written.
+
+**6. Placement, proposed.** The tasks form a milestone M6.6, proposed after M6.5. As a milestone it would delay M7 and M8 by its length (CON-11), so its tasks are ordered by the censuses, and its placement, and which of its tasks move ahead of Gate M6b or into M6.5, are for the owner to decide at Gate M6b, when M6.5 is refined. M6-6c (reading the tables with indexes of SQLite's files before M6-5) comes at once, before M6-4, as the owner decided the same day.
+
+Spec §1.1's compatibility policy table, marked "proposed; owner may revise", is read with ADR-0007 (the file format) and this amendment (the goal).
 
 ## Consequences
 
@@ -122,19 +146,21 @@ A new requirement, **FR-SQL-06** (accepted with this ADR), states this scope: vi
 - Work goes where a real application needs it. `SELECT COUNT(*)` comes with M6-8b because Django ranks it high, not because it appears early in SQLite's documentation.
 - CTEs, views and triggers get a place in the plan (M6.5) instead of an open-ended "M9+".
 - M7 and M8 start later by M6.5's length, as the owner accepted (point 5).
-- Features no target application uses may wait a long time. Users see them as ❌ in the matrix instead of discovering them at run time: every unsupported construct fails with `UNSUPPORTED`.
+- Features no target application uses may wait a long time. Users see them as ❌ in the matrix instead of discovering them at run time: every unsupported construct fails with `UNSUPPORTED` (in both modes, after the amendment).
 - Applications that only use `sqlite3` directly cannot be gate targets without an adapter. Their census still shows what they would need.
 - Upkeep: a regenerated `census.md` per M6 task, the scorecard tool and its CI check (M6-14), and a census per new target application.
+- After the amendment: the roadmap grows by M6.6, whose placement the owner decides at Gate M6b; Django's milestones keep their order. Error messages change by default, once M6.6-1 is done, for callers that compared them; safe mode keeps the old ones.
 
 ## Verification
 
 - The scorecard section exists and states its commit and date. After M6-14, a CI check fails when its numbers differ from the tool's.
 - Every M6 task commits a reclassified `census.md`, and its progress row records statements taken and tests unblocked.
-- After M6-14, each intentional difference in the matrix names its ADR or decision, and each gap names its task.
+- After M6-14, each intentional difference in the matrix names its ADR or decision, and each gap names its task. After the amendment, only the three differences of its point 2 are marked by design.
 - Gates M6a and M6b are judged on Django's agreed suites (ADR-0012). M6.5's gate is judged on the chosen applications' suites, run in a form from point 4.
 
 ## Revisit when
 
-- A target application needs something this ADR keeps out: a virtual table, an extension, or behaviour that an intentional difference changes.
-- The owner wants a SQLite-compatible C ABI (`sqlite3_*` symbols), so that bindings written for SQLite link against sqlio. Spec §1.1 leaves this as a later optional project.
+- A target application depends on one of the three differences the amendment keeps: the owner decides, with the ways to serialize its writers (ADR-0008's exclusive transactions) in view.
+- The owner answers the amendment's open questions (the counter's single-connection effect, the hooks, an unknown PRAGMA) or confirms its proposals (point 5, point 6).
+- A task of M6.6 turns out to need giving up concurrent writers: it comes back to the owner before it is done.
 - Gate M6b is reached: M6.5's targets and scope are refined then.
