@@ -44,6 +44,21 @@ sqlite_format::Writability classify_schema(const std::vector<SchemaEntry>& schem
 // The header and the schema together: what sqlio may do with the file.
 Result<sqlite_format::Writability> classify_file(Pager& pager);
 
+// Every reason sqlio may not write the file (M6-6b, `python -m sqlio
+// --check`), where classify_file stops at the first: the header's, and
+// each schema object's with its name, as classify_schema and the root-page
+// check find them.
+struct FileBlockers {
+  std::vector<std::string> header;  // the header's reasons; empty when it allows writing
+  struct Object {
+    std::string type;
+    std::string name;
+    std::string reason;
+  };
+  std::vector<Object> objects;
+};
+Result<FileBlockers> file_blockers(Pager& pager);
+
 // --- Table and index definitions for writing (roadmap M3-8b) --------------------
 
 // One index of a table: which table columns make its key, in order (-1 is

@@ -12,6 +12,7 @@
 #include "schema/table_schema.h"
 #include "core/result.h"
 #include "sql/ast.h"
+#include "storage/schema.h"
 #include "storage/durable_table.h"
 #include "storage/storage.h"
 #include "storage/versioned_table.h"
@@ -128,6 +129,11 @@ class Database final : private catalog::CatalogFiles {
 
   // The catalog, or why sqlite_schema could not be read at open.
   Result<catalog::Catalog*> catalog();
+
+  // Every reason the file cannot be written (M6-6b: the header's and each
+  // schema object's, storage::file_blockers), read from the file as it
+  // is; sqlio's own opening mode (read-only) is not one of them.
+  Result<FileBlockers> file_blockers();
 
   // Whether a committed table may have foreign keys (M6-3): true once a
   // table with foreign keys, or one sqlio cannot read (a virtual table

@@ -150,6 +150,20 @@ Result<std::vector<catalog::CatalogEntry>> Database::schema_entries(Transaction&
   return entries;
 }
 
+Result<FileBlockers> Database::file_blockers() {
+  // Page 1 and the schema change in a commit: read them between commits.
+  FileBlockers result;
+  const Status status = manager_->run_exclusive([&]() -> Status {
+    if (closed_) return kClosed;  // close() sets it before it takes the mutex
+    Result<FileBlockers> found = sqlio::file_blockers(*storage_.pager);
+    if (!found.ok()) return found.status();
+    result = std::move(found).value();
+    return Status::Ok();
+  });
+  if (!status.ok()) return status;
+  return result;
+}
+
 Result<bool> Database::foreign_keys_possible() {
   std::lock_guard<std::mutex> guard(foreign_keys_mutex_);
   if (foreign_keys_possible_) return *foreign_keys_possible_;

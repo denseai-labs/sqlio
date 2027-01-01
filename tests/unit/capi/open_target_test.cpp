@@ -110,6 +110,9 @@ TEST(OpenTargetTest, UriPathsAuthoritiesAndEscapes) {
   EXPECT_TRUE(nul.target.read_only);
 #if defined(_WIN32)
   EXPECT_EQ(decide_open("file:///C:/data/a.db", kRwc | kUri).target.path, "C:/data/a.db");
+  // A UNC path, as `python -m sqlio --check` names one: after an empty
+  // authority, the path keeps its two slashes.
+  EXPECT_EQ(decide_open("file:////server/share/a.db", kRwc | kUri).target.path, "//server/share/a.db");
 #endif
 }
 

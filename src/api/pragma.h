@@ -5,7 +5,12 @@
 // them: foreign_keys and legacy_alter_table (flags of the connection),
 // table_info, table_xinfo, index_list, index_info, foreign_key_list and
 // foreign_key_check. Any other PRAGMA is UNSUPPORTED (SQLite ignores a name
-// it does not know; sqlio refuses it rather than do nothing, FR-SQL-04).
+// it does not know; sqlio refuses it rather than do nothing, FR-SQL-04),
+// except sqlio's own `sqlio_compatibility` (M6-6b): a row for the file
+// (type "file", name "main"), then each table and each object that keeps
+// the file from being written, with its access (writable, limited,
+// read-only, unreadable), the reasons and the tasks that lift them
+// (file_check.h).
 //
 // - Only the main schema: `temp.` is UNSUPPORTED, any other "unknown
 //   database" (SQLITE_ERROR), as sqlite3TwoPartName.
@@ -54,6 +59,7 @@ enum class PragmaKind : std::uint8_t {
   kIndexInfo,
   kForeignKeyList,
   kForeignKeyCheck,
+  kSqlioCompatibility,  // sqlio's own (M6-6b): file_check.h
 };
 
 struct PragmaPlan {

@@ -105,14 +105,20 @@ DatabaseHeader new_database_header(std::uint32_t page_size, std::uint32_t sqlite
   return h;
 }
 
+std::vector<std::string> unwritable_reasons(const DatabaseHeader& h) {
+  std::vector<std::string> reasons;
+  if (h.write_version > 2) reasons.emplace_back("file format write version above 2");
+  if (h.reserved_bytes != 0) reasons.emplace_back("reserved bytes per page");
+  if (h.text_encoding == 2 || h.text_encoding == 3) reasons.emplace_back("UTF-16 text encoding");
+  if (h.largest_root_page != 0) reasons.emplace_back("auto-vacuum");
+  if (h.incremental_vacuum != 0) reasons.emplace_back("incremental vacuum");
+  if (h.schema_format > 0xFF) reasons.emplace_back("schema format with bytes above its low byte");
+  return reasons;
+}
+
 Writability classify(const DatabaseHeader& h) {
-  const auto no = [](const char* reason) { return Writability{false, reason}; };
-  if (h.write_version > 2) return no("file format write version above 2");
-  if (h.reserved_bytes != 0) return no("reserved bytes per page");
-  if (h.text_encoding == 2 || h.text_encoding == 3) return no("UTF-16 text encoding");
-  if (h.largest_root_page != 0) return no("auto-vacuum");
-  if (h.incremental_vacuum != 0) return no("incremental vacuum");
-  if (h.schema_format > 0xFF) return no("schema format with bytes above its low byte");
+  const std::vector<std::string> reasons = unwritable_reasons(h);
+  if (!reasons.empty()) return Writability{false, reasons.front()};
   // 1-4 are readable and, for rowid tables and plain indexes, writable
   // (spec §2). 0 on a database with content is read as format 1, as SQLite
   // does; above 4 is refused by parse_header. Only the low byte counts, as

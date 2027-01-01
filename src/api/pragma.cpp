@@ -1,5 +1,7 @@
 #include "api/pragma.h"
 
+#include "api/file_check.h"
+
 #include "schema/index_schema.h"
 #include "schema/table_schema.h"
 
@@ -232,6 +234,35 @@ Result<Rows> foreign_key_check(const PragmaPlan& plan, Database& db, Transaction
   return Rows();
 }
 
+const char* access_text(Access access) {
+  switch (access) {
+    case Access::kWritable: return "writable";
+    case Access::kLimited: return "limited";
+    case Access::kReadOnly: return "read-only";
+    case Access::kUnreadable: return "unreadable";
+  }
+  return "";
+}
+
+Result<Rows> compatibility(Database& db, Transaction& txn) {
+  Result<FileCheck> check = check_database(db, txn);
+  if (!check.ok()) return check.status();
+  const FileCheck& c = check.value();
+  Rows rows;
+  std::string reason = c.header;
+  if (reason.empty() && !c.writable) reason = "an object below keeps the file from being written";
+  rows.push_back({Value::of_text("file"), Value::of_text("main"),
+                  Value::of_text(c.writable ? "writable" : "read-only"),
+                  reason.empty() ? Value::null() : Value::of_text(reason),
+                  c.header.empty() ? Value::null() : Value::of_text(lifted_by(c.header_reasons))});
+  for (const ObjectCheck& o : c.objects) {
+    rows.push_back({Value::of_text(o.type), Value::of_text(o.name), Value::of_text(access_text(o.access)),
+                    o.reason.empty() ? Value::null() : Value::of_text(o.reason),
+                    o.lifted_by.empty() ? Value::null() : Value::of_text(o.lifted_by)});
+  }
+  return rows;
+}
+
 }  // namespace
 
 Result<PragmaPlan> plan_pragma(const sql::Pragma& pragma, const PragmaFlags& flags) {
@@ -269,6 +300,9 @@ Result<PragmaPlan> plan_pragma(const sql::Pragma& pragma, const PragmaFlags& fla
   } else if (same(name, "foreign_key_check")) {
     plan.kind = PragmaKind::kForeignKeyCheck;
     plan.columns = {"table", "rowid", "parent", "fkid"};
+  } else if (same(name, "sqlio_compatibility") && !pragma.has_value) {
+    plan.kind = PragmaKind::kSqlioCompatibility;
+    plan.columns = {"type", "name", "access", "reason", "lifted_by"};
   } else {
     return kNotSupported;
   }
@@ -292,6 +326,7 @@ Result<std::vector<std::vector<Value>>> pragma_rows(const PragmaPlan& plan, Data
     case PragmaKind::kIndexInfo: return index_info(plan, db, txn);
     case PragmaKind::kForeignKeyList: return foreign_key_list(plan, db, txn);
     case PragmaKind::kForeignKeyCheck: return foreign_key_check(plan, db, txn);
+    case PragmaKind::kSqlioCompatibility: return compatibility(db, txn);
   }
   return Rows();
 }

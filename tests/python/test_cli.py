@@ -82,7 +82,7 @@ def test_the_version_and_the_help():
     assert (r.returncode, r.stdout) == (0, f"sqlio version {sqlio.sqlio_version}\n")
     r = run("-h")
     assert r.returncode == 0
-    assert r.stdout.startswith("usage: python -m sqlio [-h] [-v] [filename] [sql]")
+    assert r.stdout.startswith("usage: python -m sqlio [-h] [--check] [-v] [filename] [sql]")
 
 
 @needs_sqlite3_cli
@@ -171,3 +171,93 @@ def test_main_in_process(capsys):
         main([":memory:", "SELECT x"])
     assert exit.value.code == 1
     assert capsys.readouterr().err == "OperationalError (SQLITE_ERROR): no such column\n"
+
+
+# --check (M6-6b): what sqlio can do with a database file, without writing it.
+
+def test_check_reports_each_table_and_exits_with_3_when_something_is_refused(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "app.db"
+    con = sqlite3.connect(path)
+    con.executescript("CREATE TABLE plain(a); CREATE TABLE indexed(a, b); CREATE INDEX i ON indexed(b);"
+                      "CREATE TABLE strict_one(a, b NOT NULL DEFAULT 0)")
+    con.close()
+    before = path.read_bytes()
+    result = run("--check", str(path))
+    assert result.returncode == 3, result.stderr
+    lines = result.stdout.splitlines()
+    assert lines[0].startswith("sqlio compatibility check of ")
+    assert "  file: writable" in lines
+    assert "  table plain: writable" in lines
+    assert any(line.startswith("  table indexed: unreadable:") and "M6-5" in line for line in lines)
+    assert any(line.startswith("  table strict_one: read-only:") and "M6-4" in line for line in lines)
+    assert path.read_bytes() == before  # nothing written
+
+
+def test_check_of_a_file_sqlio_writes_whole_exits_with_0(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "simple.db"
+    con = sqlite3.connect(path)
+    con.execute("CREATE TABLE t(a INTEGER PRIMARY KEY, b)")
+    con.close()
+    result = run("--check", str(path))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "  table t: writable" in result.stdout.splitlines()
+
+
+def test_check_reports_a_limited_table_and_exits_with_3(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "limited.db"
+    con = sqlite3.connect(path)
+    con.execute("CREATE TABLE t(a INTEGER PRIMARY KEY, b DEFAULT 7)")
+    con.close()
+    result = run("--check", str(path))
+    assert result.returncode == 3, result.stdout + result.stderr
+    assert any(line.startswith("  table t: limited: an INSERT leaving out a column with a DEFAULT")
+               and "(lifted by M6-4 (DEFAULT))" in line for line in result.stdout.splitlines())
+
+
+def test_check_of_a_file_whose_name_has_uri_characters(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "100% #1.db"
+    con = sqlite3.connect(path)
+    con.execute("CREATE TABLE t(a INTEGER PRIMARY KEY, b)")
+    con.close()
+    result = run("--check", str(path))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "  table t: writable" in result.stdout.splitlines()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="drive and UNC paths are Windows'")
+def test_check_names_windows_paths_as_sqlio_opens_them():
+    from sqlio.__main__ import file_uri
+
+    assert file_uri(r"C:\dir\a b.db") == "file:///C:/dir/a%20b.db"
+    assert file_uri(r"\\server\share\x.db") == "file:////server/share/x.db"
+
+
+@pytest.mark.parametrize("args", [["--check"], ["--check", ":memory:"], ["--check", "a.db", "SELECT 1"]])
+def test_check_without_one_database_file_is_a_usage_error(args):
+    result = run(*args)
+    assert result.returncode == 2
+    assert "--check takes one database file" in result.stderr
+
+
+def test_check_of_a_missing_file_creates_nothing_and_exits_with_1(tmp_path):
+    path = tmp_path / "missing.db"
+    result = run("--check", str(path))
+    assert result.returncode == 1
+    assert "cannot check" in result.stderr
+    assert not path.exists()
+
+
+def test_check_of_a_file_that_is_not_a_database_exits_with_1(tmp_path):
+    path = tmp_path / "text.db"
+    path.write_bytes(b"not a database" * 400)
+    result = run("--check", str(path))
+    assert result.returncode == 1
+    assert "cannot check" in result.stderr

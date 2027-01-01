@@ -96,7 +96,7 @@ An exception during a commit whose outcome is unknown (the WAL sync failed: `SQL
 
 ## The shell
 
-`python -m sqlio [filename] [sql]` is a small SQL shell like CPython's `python -m sqlite3`: with an SQL argument it runs it in autocommit, prints the rows and exits (status 1 on an error); without one it reads statements interactively (`.help`, `.version`, `.quit`).
+`python -m sqlio [filename] [sql]` is a small SQL shell like CPython's `python -m sqlite3`: with an SQL argument it runs it in autocommit, prints the rows and exits (status 1 on an error); without one it reads statements interactively (`.help`, `.version`, `.quit`). `python -m sqlio --check FILE` reports what sqlio can do with a database file, say one SQLite wrote, without writing it: whether the file may be written, then each table (writable; limited, when some statements or rows are refused; read-only; unreadable) and each object that keeps the file from being written, with the reason and the roadmap task that lifts it (exit status 0 when everything may be written without limits, 3 otherwise, 1 when the file cannot be checked, 2 on a usage error; `PRAGMA sqlio_compatibility` gives the same rows). Drive and UNC paths are both accepted.
 
 ## Differences from `sqlite3`
 

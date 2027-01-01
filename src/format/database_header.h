@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace sqlio {
 namespace sqlite_format {
@@ -71,6 +72,10 @@ struct Writability {
   std::string reason;  // empty when writable
 };
 Writability classify(const DatabaseHeader& header);
+
+// Every such feature of the header, in classify's order (the first is
+// classify's reason); empty when sqlio may write it.
+std::vector<std::string> unwritable_reasons(const DatabaseHeader& header);
 
 // The schema format as SQLite uses it: the field's low byte, 0 read as 1
 // (sqlite3InitOne).

@@ -11,6 +11,8 @@ argparse's ``color=`` only from 3.14, which added it (the package supports
 3.11+).
 """
 
+import os
+import urllib.parse
 import sys
 from argparse import ArgumentParser
 from code import InteractiveConsole
@@ -73,6 +75,52 @@ class SqlioInteractiveConsole(InteractiveConsole):
         return False
 
 
+def file_uri(filename):
+    """A `file:` URI naming `filename` as sqlio's open reads it
+    (open_target.h): the path absolute, with forward slashes, %-escaped
+    (so '?', '#' and '%' stay in it), after an empty authority: "file:///C:/x"
+    for a drive path, "file:////server/share/x" for a UNC one."""
+    path = os.path.abspath(filename)
+    if os.sep != "/":
+        path = path.replace(os.sep, "/")
+    if not path.startswith("/"):
+        path = "/" + path  # a drive path: "/C:/x" names "C:/x"
+    # As bytes: a POSIX name that is not UTF-8 keeps its bytes.
+    return "file://" + urllib.parse.quote(os.fsencode(path), safe="/:")
+
+
+def check(filename):
+    """`--check FILE` (M6-6b): what sqlio can do with a database file, and
+    why not more, from PRAGMA sqlio_compatibility; the file is opened
+    read-only (a missing one is not created) and nothing is written. Exit
+    status: 0 when the file and every table may be written without limits,
+    3 when something is limited, read-only or unreadable (2 is argparse's
+    usage error), 1 when the file could not be checked."""
+    uri = file_uri(filename) + "?mode=ro"
+    try:
+        con = sqlio.connect(uri, uri=True)
+        try:
+            rows = con.execute("PRAGMA sqlio_compatibility").fetchall()
+        finally:
+            con.close()
+    except sqlio.Error as e:
+        print(f"sqlio cannot check {filename!r}: {e}", file=sys.stderr)
+        return 1
+    print(f"sqlio compatibility check of {filename!r} (sqlio {sqlio.sqlio_version})")
+    everything_writable = True
+    for kind, name, access, reason, lifted in rows:
+        if access != "writable":
+            everything_writable = False
+        label = "file" if kind == "file" else f"{kind} {name}"
+        line = f"  {label}: {access}"
+        if reason:
+            line += f": {reason}"
+        if lifted:
+            line += f" (lifted by {lifted})"
+        print(line)
+    return 0 if everything_writable else 3
+
+
 def main(*args):
     color = {"color": True} if sys.version_info >= (3, 14) else {}
     parser = ArgumentParser(description="Python sqlio CLI", prog="python -m sqlio", **color)
@@ -88,11 +136,20 @@ def main(*args):
         help="An SQL query to execute. Any returned rows are printed to stdout.",
     )
     parser.add_argument(
+        "--check", action="store_true",
+        help=("Report what sqlio can do with the database file (which tables it reads and writes, "
+              "and why not more), without writing it."),
+    )
+    parser.add_argument(
         "-v", "--version", action="version",
         version=f"sqlio version {sqlio.sqlio_version}",
         help="Print the sqlio version",
     )
     args = parser.parse_args(*args)
+    if args.check:
+        if args.filename == ":memory:" or args.sql:
+            parser.error("--check takes one database file")
+        sys.exit(check(args.filename))
 
     if args.filename == ":memory:":
         db_name = "a transient in-memory database"

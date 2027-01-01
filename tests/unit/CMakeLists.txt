@@ -34,11 +34,13 @@ add_executable(sqlio_unit_tests
   format/sqlite_codec_test.cpp
   format/compare_test.cpp
   api/database_registry_test.cpp
+  api/file_check_test.cpp
   api/memory_registry_test.cpp
   api/session_test.cpp
   api/sql_concurrency_proof_test.cpp
   api/subset_test.cpp
   capi/capi_test.cpp
+  capi/compatibility_check_test.cpp
   capi/decltype_test.cpp
   capi/functions_test.cpp
   capi/parameters_test.cpp

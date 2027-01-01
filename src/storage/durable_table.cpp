@@ -17,7 +17,7 @@ namespace {
 
 constexpr Status kNoSuchTable(StatusCode::kNotFound, "no such table");
 constexpr Status kIndexedTable(StatusCode::kUnsupported,
-                               "a table with indexes is not yet written transactionally (M6)");
+                               "a table with indexes is not opened, to read or to write, before M6-5");
 constexpr Status kNoSequenceTable(StatusCode::kUnsupported, "an AUTOINCREMENT table without sqlite_sequence");
 constexpr Status kSequenceTable(StatusCode::kUnsupported,
                                 "sqlite_sequence is kept by sqlio, not opened as a table");

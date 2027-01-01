@@ -175,15 +175,21 @@ Result<std::vector<SchemaEntry>> read_schema(Pager& pager) {
   if (!scanned.ok()) return scanned;
   return schema;
 }
-sqlite_format::Writability classify_schema(const std::vector<SchemaEntry>& schema) {
+namespace {
+
+// Each schema object's classification, in the schema's order, until
+// `visit` returns false.
+template <typename Visit>
+void classify_each(const std::vector<SchemaEntry>& schema, Visit visit) {
   std::map<std::string, Result<schemadef::TableSchema>> tables;
   for (const SchemaEntry& entry : schema) {
     if (entry.type == "table") tables.emplace(entry.name, schemadef::table_schema(entry.sql));
   }
   for (const SchemaEntry& entry : schema) {
-    if (entry.irregular) return no("irregular sqlite_schema row " + entry.name);
     Writability w;
-    if (entry.type == "trigger") {
+    if (entry.irregular) {
+      w = no("irregular sqlite_schema row " + entry.name);
+    } else if (entry.type == "trigger") {
       w = no("trigger " + entry.name);
     } else if (entry.type == "view") {
       w = no("view " + entry.name);
@@ -194,9 +200,20 @@ sqlite_format::Writability classify_schema(const std::vector<SchemaEntry>& schem
     } else {
       w = no("unknown schema object " + entry.name);
     }
-    if (!w.writable) return w;
+    if (!visit(entry, w)) return;
   }
-  return Writability{};
+}
+
+}  // namespace
+
+sqlite_format::Writability classify_schema(const std::vector<SchemaEntry>& schema) {
+  Writability first;
+  classify_each(schema, [&first](const SchemaEntry&, const Writability& w) {
+    if (w.writable) return true;
+    first = w;
+    return false;
+  });
+  return first;
 }
 
 Result<sqlite_format::Writability> classify_file(Pager& pager) {
@@ -216,6 +233,26 @@ Result<sqlite_format::Writability> classify_file(Pager& pager) {
     if (!valid) return Writability{false, "invalid root page for " + entry.name};
   }
   return Writability{};
+}
+
+Result<FileBlockers> file_blockers(Pager& pager) {
+  FileBlockers blockers;
+  if (!pager.is_new()) blockers.header = sqlite_format::unwritable_reasons(pager.header());
+  const Result<std::vector<SchemaEntry>> schema = read_schema(pager);
+  if (!schema.ok()) return schema.status();
+  classify_each(schema.value(), [&blockers](const SchemaEntry& entry, const Writability& w) {
+    if (!w.writable) blockers.objects.push_back(FileBlockers::Object{entry.type, entry.name, w.reason});
+    return true;
+  });
+  std::set<std::int64_t> roots;
+  for (const SchemaEntry& entry : schema.value()) {
+    const bool has_tree = entry.type == "table" || entry.type == "index";
+    const bool valid = has_tree ? entry.root_page >= 2 && entry.root_page <= pager.page_count() &&
+                                      roots.insert(entry.root_page).second
+                                : entry.root_page == 0;
+    if (!valid) blockers.objects.push_back(FileBlockers::Object{entry.type, entry.name, "invalid root page for " + entry.name});
+  }
+  return blockers;
 }
 
 // --- Table and index definitions ---------------------------------------------------
