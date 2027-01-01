@@ -155,11 +155,12 @@ bool is_comparison(const Expr& e) {
 // hexadecimal of at most 16 significant digits, two's complement) that fits
 // 64 bits is an integer, a longer
 // one its text with the sign, which a numeric affinity converts; a REAL
-// literal its value; NUMERIC for a number when the affinity is BLOB.
+// literal keeps its type under BLOB affinity. Only integer tokens need
+// NUMERIC there to handle the out-of-range text (including INT64_MIN).
 std::optional<Value> literal_default(const Expr& e, bool negative, Affinity affinity) {
-  const Affinity number = affinity == Affinity::kBlob ? Affinity::kNumeric : affinity;
   switch (e.kind) {
     case ExprKind::kInteger: {
+      const Affinity number = affinity == Affinity::kBlob ? Affinity::kNumeric : affinity;
       std::int64_t v = 0;
       bool fits = true;
       if (is_hex(e.text)) {
@@ -180,7 +181,7 @@ std::optional<Value> literal_default(const Expr& e, bool negative, Affinity affi
     }
     case ExprKind::kFloat: {
       const double r = text_to_real(e.text).value;
-      return apply_column_affinity(Value::of_real(negative ? -r : r), number);
+      return apply_column_affinity(Value::of_real(negative ? -r : r), affinity);
     }
     case ExprKind::kString:
       return apply_column_affinity(Value::of_text(e.text), affinity);
@@ -204,8 +205,8 @@ std::optional<Value> literal_default(const Expr& e, bool negative, Affinity affi
 
 // sqlite3ValueFromExpr of a DEFAULT's program, with the column's affinity
 // (as SQLite 3.55.0 reads it back for rows older than the column, checked
-// against it): unary + passed over; CAST(x AS type) x with the type's
-// affinity, cast, then `affinity`; a unary - of a number literal in one
+// against it): unary + passed over; CAST uses the original operand, then
+// applies the column affinity. A unary - of a number literal in one
 // step, of anything else its operand's value made a number and negated;
 // literals, TRUE and FALSE.
 // Nothing for other shapes, which give no value (NULL).
@@ -215,7 +216,8 @@ std::optional<Value> value_from_expr(const Statement& st, ExprId id, Affinity af
   const Expr& e = node(id);
   if (e.kind == ExprKind::kCast) {
     const Affinity to = affinity_of_type(e.text);
-    const std::optional<Value> v = value_from_expr(st, e.left, to);
+    // INTEGER affinity would parse the exponent in '1e5' before CAST can stop at 'e'.
+    const std::optional<Value> v = value_from_expr(st, e.left, Affinity::kBlob);
     if (!v) return std::nullopt;
     return apply_column_affinity(cast(*v, to), affinity);
   }

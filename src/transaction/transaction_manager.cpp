@@ -49,13 +49,13 @@ constexpr Status kLostInsertRace(StatusCode::kConstraint,
 // base's error otherwise.
 Result<std::optional<VersionedTable::Row>> first_other_live(const VersionedTable& table, KeyRange range, Timestamp at,
                                                            const std::atomic<bool>* expired, const StagedWrites* own,
-                                                           std::string_view mine, Timestamp seen) {
+                                                           const std::string* mine, Timestamp seen) {
   for (;;) {
     VersionedTable::ScanBatch batch = table.scan(range, at, 16, expired);
     if (batch.expired) return kSnapshotTooOld;
     if (!batch.error.ok()) return batch.error;
     for (VersionedTable::Row& row : batch.rows) {
-      if (row.key == mine) continue;
+      if (mine != nullptr && row.key == *mine) continue;
       const std::optional<std::string>* staged = own == nullptr ? nullptr : own->find(row.key);
       if (staged != nullptr && (staged->has_value() || row.cts <= seen)) continue;
       return std::optional<VersionedTable::Row>(std::move(row));
@@ -584,14 +584,14 @@ Status Transaction::insert_unique(VersionedTable& table, const KeyRange& unique,
   // A live entry of that unique key in our view, then in the newest
   // accepted state: the caller learns it exists, a read validated at commit.
   Result<std::optional<VersionedTable::Row>> seen =
-      first_other_live(table, unique, snapshot(), snapshot_.expiry_flag(), own, key, snapshot());
+      first_other_live(table, unique, snapshot(), snapshot_.expiry_flag(), own, &key, snapshot());
   if (!seen.ok()) return seen.status().code() == StatusCode::kSnapshotTooOld ? too_old(seen.status()) : seen.status();
   if (seen.value()) {
     reads_.push_back(ReadEntry{&table, std::move(seen.value()->key), true, seen.value()->cts});
     return kKeyExists;
   }
   Result<std::optional<VersionedTable::Row>> newest =
-      first_other_live(table, unique, kNewestTimestamp, nullptr, own, key, snapshot());
+      first_other_live(table, unique, kNewestTimestamp, nullptr, own, &key, snapshot());
   if (!newest.ok()) return newest.status();
   if (newest.value()) {
     const Status durable = wait_durable(newest.value()->cts);  // reported once it cannot be taken back
@@ -607,7 +607,7 @@ Status Transaction::insert_unique(VersionedTable& table, const KeyRange& unique,
   if (!at_snapshot.error.ok()) return at_snapshot.error;
   // Bookkeeping with the strong guarantee: undo on std::bad_alloc.
   remember(table, key);
-  unique_reads_.push_back(UniqueRead{&table, unique, key});
+  unique_reads_.push_back(UniqueRead{&table, unique});
   try {
     std::set<std::string, std::less<>>* inserted_keys = at_snapshot.found ? nullptr : &inserts_for(table);
     const bool added = inserted_keys != nullptr && inserted_keys->insert(key).second;
@@ -984,20 +984,28 @@ Status TransactionManager::validate_and_install(Transaction& txn, Timestamp snap
     }
   }
 
-  // Step 3, unique keys (ADR-0011 "Uniqueness"): no unique key this
-  // transaction inserted (and still holds) was taken by another commit
-  // since; a live entry there is a lost insert race, a tombstone is absent.
+  // Step 3, unique keys (ADR-0011): even an insert later undone observed
+  // that its unique key was free. Recheck the whole range, including the
+  // original rowid if no longer staged. Step 3 above covers staged keys.
   bool unique_failure = false;
   for (const Transaction::UniqueRead& unique : txn.unique_reads_) {
+    if (expired && unique.table->durable()) return kExpiredCommit;
     const StagedWrites* own = txn.own_writes(unique.table);
-    const std::optional<std::string>* staged = own == nullptr ? nullptr : own->find(unique.key);
-    if (staged == nullptr || !staged->has_value()) continue;  // taken back since
-    if (expired && unique.table->durable()) return kExpiredCommit;  // as for reads above
     const Result<std::optional<VersionedTable::Row>> taken =
-        first_other_live(*unique.table, unique.range, kNewestTimestamp, nullptr, own, unique.key,
-                         kNewestTimestamp);  // an own delete's key changed since: step 3's conflict
+        first_other_live(*unique.table, unique.range, kNewestTimestamp, nullptr, own, nullptr, kNewestTimestamp);
     if (!taken.ok()) return taken.status();
-    if (taken.value()) unique_failure = true;
+    // Undo can expose a row we had deleted in our snapshot. Only a new
+    // live entry invalidates the read. A tombstone still counts as absent.
+    if (!taken.value() || taken.value()->cts <= snapshot) continue;
+    // A lost insert race only if we still hold this key, at any rowid.
+    const bool held = own != nullptr && unique.range.in_order(own->entries(), [](auto first, auto last) {
+      return std::any_of(first, last, [](const auto& entry) { return entry.second.has_value(); });
+    });
+    if (held) {
+      unique_failure = true;
+    } else {
+      other_failure = true;
+    }
   }
 
   // Step 4: classify. CONSTRAINT only if every failure is about a key this

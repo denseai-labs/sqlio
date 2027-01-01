@@ -296,6 +296,34 @@ TEST(IndexedTableWriteTest, AUniquenessRaceIsLostAtCommitAndAFreedKeyIsNot) {
   EXPECT_EQ(theirs.integrity_check(), "ok");
 }
 
+// M6-5a, FR-TX-04: neither serial order allows both first INSERTs to
+// succeed. The second committer must retry, even though the final keys differ.
+TEST(IndexedTableWriteTest, ExchangingUniqueKeysCannotCommitBothTransactions) {
+  for (bool reverse : {false, true}) {
+    SCOPED_TRACE(reverse);
+    TempDir dir;
+    const std::string path = dir.file("exchange.db");
+    OracleDb(path).exec("CREATE TABLE t(id INTEGER PRIMARY KEY, k TEXT UNIQUE)");
+    sqlio_db* a = nullptr;
+    sqlio_db* b = nullptr;
+    ASSERT_EQ(sqlio_open_v2(path.c_str(), &a, SQLIO_OPEN_READWRITE, nullptr), SQLIO_OK);
+    ASSERT_EQ(sqlio_open_v2(path.c_str(), &b, SQLIO_OPEN_READWRITE, nullptr), SQLIO_OK);
+    ASSERT_EQ(run(a, "BEGIN; INSERT INTO t VALUES(1, 'x')"), SQLIO_OK);
+    ASSERT_EQ(run(b, "BEGIN; INSERT INTO t VALUES(2, 'y')"), SQLIO_OK);
+    ASSERT_EQ(run(a, "UPDATE t SET k='y' WHERE id=1"), SQLIO_OK);
+    ASSERT_EQ(run(b, "UPDATE t SET k='x' WHERE id=2"), SQLIO_OK);
+    EXPECT_EQ(run(reverse ? b : a, "COMMIT"), SQLIO_OK);
+    sqlio_db* loser = reverse ? a : b;
+    EXPECT_EQ(run(loser, "COMMIT"), SQLIO_BUSY_SNAPSHOT);
+    EXPECT_EQ(sqlio_get_autocommit(loser), 1);
+    sqlio_close(a);
+    sqlio_close(b);
+    OracleDb actual(path);
+    EXPECT_EQ(actual.query("SELECT id, k FROM t"), (reverse ? Rows{{"2", "x"}} : Rows{{"1", "y"}}));
+    EXPECT_EQ(actual.integrity_check(), "ok");
+  }
+}
+
 // Threads on connections of their own insert and delete overlapping
 // UNIQUE keys while a reader scans (for ThreadSanitizer: index tables
 // opened, resolved, validated, installed and collected concurrently). No

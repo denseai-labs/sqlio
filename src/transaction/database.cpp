@@ -254,7 +254,7 @@ Result<std::shared_ptr<VersionedTable>> Database::object_table(const catalog::Ca
     if (!table.ok()) return table.status();
     // Its indexes, each a table of its own (M6-5a), by their catalog entries.
     std::vector<std::pair<IndexDefinition, std::shared_ptr<VersionedTable>>> indexes;
-    std::vector<std::uint64_t> index_ids;
+    decltype(tables_) opened;
     if (const auto* base = dynamic_cast<const BtreeTableBase*>(table.value()->base())) {
       if (base->definition()) {
         for (const IndexDefinition& index : base->definition()->indexes) {
@@ -263,15 +263,18 @@ Result<std::shared_ptr<VersionedTable>> Database::object_table(const catalog::Ca
           if (!found.value() || found.value()->type != "index") return kIndexNotInCatalog;
           indexes.emplace_back(index, std::shared_ptr<VersionedTable>(
                                           open_index_table(*storage_.pager, index, base->writable())));
-          index_ids.push_back(found.value()->object_id);
+          opened.emplace(found.value()->object_id, indexes.back().second);
         }
       }
     }
-    std::lock_guard<std::mutex> guard(tables_mutex_);
     result = std::shared_ptr<VersionedTable>(std::move(table).value());
-    tables_.emplace(entry.object_id, result);
-    for (std::size_t i = 0; i < indexes.size(); ++i) tables_.emplace(index_ids[i], indexes[i].second);
-    table_indexes_[entry.object_id] = std::move(indexes);
+    opened.emplace(entry.object_id, result);
+    // Publish the table and its indexes together. Allocate the last node
+    // before making the table visible to the fast path. With integer keys
+    // and equal allocators, merge only transfers existing nodes.
+    std::lock_guard<std::mutex> guard(tables_mutex_);
+    table_indexes_.emplace(entry.object_id, std::move(indexes));
+    tables_.merge(opened);
     return Status::Ok();
   });
   if (!status.ok()) return status;

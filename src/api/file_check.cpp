@@ -157,10 +157,9 @@ Result<FileCheck> check_database(Database& db, Transaction& txn) {
         table.access = Access::kReadOnly;
         table.reasons.push_back(text_of(b.read_only));
       }
-      if (!b.unwritable.ok()) {
-        table.access = Access::kReadOnly;
-        table.reasons.push_back(text_of(b.unwritable));
-      }
+      // The binder bypasses these constraints for DELETE. A file-wide
+      // write refusal still takes precedence over this operation limit.
+      if (!b.unwritable.ok()) limit.write.push_back(text_of(b.unwritable) + " (INSERT and UPDATE refused)");
       // binder.cpp's kDefaultUnsupported: a DEFAULT (not the rowid's)
       // outside the subset refuses an INSERT that leaves its column out (one
       // SQLite refuses too gives SQLite's error: no limit of sqlio's).

@@ -121,11 +121,10 @@ class Transaction {
   // this transaction's view or in the newest accepted state, the statement
   // fails at once with kConstraint (the entry observed is recorded as a
   // read); otherwise the range is recorded and checked again at commit,
-  // where an entry another transaction committed there meanwhile and that
-  // is live fails it with kConstraint, as a lost insert race. A range whose
-  // insert the transaction took back (statement rollback, ROLLBACK TO, a
-  // later delete) is not checked. kSnapshotTooOld once the snapshot has
-  // expired.
+  // where another transaction's new live entry fails it with kConstraint
+  // if we still hold the unique key. An insert taken back leaves the read
+  // of its absence, so a new live entry instead gives kConflict (FR-TX-04).
+  // kSnapshotTooOld once the snapshot has expired.
   Status insert_unique(VersionedTable& table, const KeyRange& unique, std::string key, std::string value);
 
   // Forgets this transaction's writes to `table` (DROP TABLE of a table it
@@ -273,11 +272,10 @@ class Transaction {
   bool exclusive_ = false;  // holds the exclusive-writer token while active
   std::vector<ReadEntry> reads_;
   std::vector<ScanEntry> scans_;
-  // insert_unique's ranges, each with the key it inserted (commit step 3).
+  // Reads of an absent unique key survive undo, like point and range reads.
   struct UniqueRead {
     VersionedTable* table;
     KeyRange range;
-    std::string key;
   };
   std::vector<UniqueRead> unique_reads_;
   std::map<VersionedTable*, StagedWrites, TableOrder> writes_;

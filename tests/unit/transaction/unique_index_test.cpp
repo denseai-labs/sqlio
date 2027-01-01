@@ -4,7 +4,7 @@
 // in the transaction's view or in the newest accepted state, and checks the
 // range again at commit, where a live entry another transaction committed
 // meanwhile is a lost insert race (CONSTRAINT), a tombstone is absent, and
-// an insert taken back is not checked.
+// an insert taken back leaves a read of the key's absence (FR-TX-04).
 
 #include "transaction/transaction_manager.h"
 
@@ -83,7 +83,7 @@ TEST(UniqueIndexTest, AnEntryInTheSnapshotDeletedSinceStillFailsTheStatement) {
       << "still in its view";
 }
 
-TEST(UniqueIndexTest, AnInsertDeletedAgainIsNotChecked) {
+TEST(UniqueIndexTest, ADeletedInsertStillReadTheKeysAbsence) {
   TransactionManager manager;
   VersionedTable index;
   VersionedTable other;
@@ -92,7 +92,7 @@ TEST(UniqueIndexTest, AnInsertDeletedAgainIsNotChecked) {
   txn->erase(index, key("a", 2));
   txn->put(other, "x", "y");
   commit_insert(manager, index, "a", 1);
-  EXPECT_TRUE(manager.commit(*txn).ok());
+  EXPECT_EQ(manager.commit(*txn).code(), StatusCode::kConflict);
 }
 
 TEST(UniqueIndexTest, ALostRaceIsAConstraintAtCommit) {
@@ -121,20 +121,64 @@ TEST(UniqueIndexTest, AKeyTakenAndFreedBeforeTheCommitIsFree) {
   EXPECT_TRUE(manager.commit(*txn).ok()) << "a tombstone counts as absent";
 }
 
-TEST(UniqueIndexTest, AnInsertTakenBackIsNotChecked) {
+TEST(UniqueIndexTest, AWithdrawnInsertRetainsItsReadButCannotLoseAnInsertRace) {
+  for (bool statement : {false, true}) {
+    for (int rowid : {1, 2}) {  // another entry, or the exact key we withdrew
+      TransactionManager manager;
+      VersionedTable index;
+      VersionedTable other;
+      auto txn = manager.begin();
+      const std::size_t mark = txn->savepoint();
+      if (statement) txn->begin_statement();
+      ASSERT_TRUE(txn->insert_unique(index, unique_range("a"), key("a", 2), "e").ok());
+      if (statement) {
+        txn->rollback_statement();
+      } else {
+        txn->rollback_to(mark);
+      }
+      txn->put(other, "x", "y");
+      commit_insert(manager, index, "a", rowid);
+      EXPECT_EQ(manager.commit(*txn).code(), StatusCode::kConflict);
+    }
+  }
+}
+
+TEST(UniqueIndexTest, ReusingTheUniqueKeyAtAnotherRowidStillLosesAnInsertRace) {
+  TransactionManager manager;
+  VersionedTable index;
+  auto txn = manager.begin();
+  ASSERT_TRUE(txn->insert_unique(index, unique_range("a"), key("a", 2), "e").ok());
+  txn->erase(index, key("a", 2));
+  ASSERT_TRUE(txn->insert_unique(index, unique_range("a"), key("a", 3), "e").ok());
+  commit_insert(manager, index, "a", 1);
+  EXPECT_EQ(manager.commit(*txn).code(), StatusCode::kConstraint);
+}
+
+TEST(UniqueIndexTest, AWithdrawnKeyTakenAndFreedAgainIsStillAbsent) {
   TransactionManager manager;
   VersionedTable index;
   VersionedTable other;
   auto txn = manager.begin();
-  txn->begin_statement();
-  ASSERT_TRUE(txn->insert_unique(index, unique_range("a"), key("a", 2), "e").ok());
-  txn->rollback_statement();
   const std::size_t mark = txn->savepoint();
-  ASSERT_TRUE(txn->insert_unique(index, unique_range("b"), key("b", 2), "e").ok());
+  ASSERT_TRUE(txn->insert_unique(index, unique_range("a"), key("a", 2), "e").ok());
   txn->rollback_to(mark);
   txn->put(other, "x", "y");
   commit_insert(manager, index, "a", 1);
-  commit_insert(manager, index, "b", 1);
+  commit_erase(manager, index, "a", 1);
+  EXPECT_TRUE(manager.commit(*txn).ok());
+}
+
+TEST(UniqueIndexTest, RollingBackToAnUnchangedCommittedKeyDoesNotConflict) {
+  TransactionManager manager;
+  VersionedTable index;
+  VersionedTable other;
+  commit_insert(manager, index, "a", 1);
+  auto txn = manager.begin();
+  const std::size_t mark = txn->savepoint();
+  txn->erase(index, key("a", 1));
+  ASSERT_TRUE(txn->insert_unique(index, unique_range("a"), key("a", 2), "e").ok());
+  txn->rollback_to(mark);
+  txn->put(other, "x", "y");
   EXPECT_TRUE(manager.commit(*txn).ok());
 }
 

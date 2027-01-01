@@ -121,7 +121,11 @@ void write_file(const std::string& path) {
       "ALTER TABLE old ADD COLUMN m14 TEXT DEFAULT 0012345678901;"
       "ALTER TABLE old ADD COLUMN m15 DEFAULT (CAST(1.5 AS INTEGER));"
       "ALTER TABLE old ADD COLUMN m16 TEXT DEFAULT (CAST(2.5 AS INTEGER));"
+      "ALTER TABLE old ADD COLUMN m17 BLOB DEFAULT 2.0;"
+      "ALTER TABLE old ADD COLUMN m18 DEFAULT -2.0;"
       "ALTER TABLE old ADD COLUMN m19 TEXT DEFAULT 0x0000000000000000001;"
+      "ALTER TABLE old ADD COLUMN m20 INTEGER DEFAULT (CAST('3.0e+5' AS INTEGER));"
+      "ALTER TABLE old ADD COLUMN m21 DEFAULT (CAST(2.0 AS TEXT));"
       "CREATE TABLE lg(id INTEGER PRIMARY KEY, msg, created TEXT DEFAULT (datetime('now')));"
       "INSERT INTO lg(id, msg) VALUES (1, 'a');"
       "CREATE TABLE kd(id INTEGER PRIMARY KEY DEFAULT (hex(1)), v);"
@@ -141,7 +145,8 @@ const char* const kOldRows =
     " quote(num), typeof(num), quote(par), req, quote(k1), quote(k2), quote(k3), quote(k4), quote(k5), quote(k6),"
     " quote(k7), quote(k8), typeof(k8), quote(k9), quote(k10), quote(k11), quote(m1), quote(m2), quote(m3),"
     " quote(m4), quote(m5), quote(m6), quote(m7), quote(m8), quote(m10), quote(m11), quote(m12),"
-    " quote(m13), quote(m14), quote(m15), quote(m16), quote(m19) FROM old ORDER BY id";
+    " quote(m13), quote(m14), quote(m15), quote(m16), typeof(m17), 5/m17, typeof(m18), 5/m18, quote(m19),"
+    " quote(m20), quote(m21) FROM old ORDER BY id";
 // Hexadecimal DEFAULTs over 64 bits, after which SQLite refuses an INSERT
 // that leaves the column out ("hex literal too big"): a table of their own.
 const char* const kHexRows = "SELECT id, quote(h1), quote(h2), quote(h3) FROM hx ORDER BY id";
@@ -169,6 +174,33 @@ TEST(ConstraintsTest, RowsOlderThanTheirColumnReadItsDefaultAsInSqlite) {
     EXPECT_EQ(query(db, "SELECT id FROM old WHERE t = '5' AND i = 12 AND req = 0 ORDER BY id"),
               (Rows{{"1"}, {"2"}, {"3"}}));
     sqlio_close(db);
+  }
+}
+
+// M6-4, M6-5a, FR-FMT-01/02: a row older than the indexed column has
+// no stored y. Its old index key must come from exactly SQLite's DEFAULT.
+TEST(ConstraintsTest, WritesUseTheOriginalIndexKeyForACastDefault) {
+  for (const char* sql : {"UPDATE t SET x='b'", "UPDATE t SET y=2", "DELETE FROM t"}) {
+    SCOPED_TRACE(sql);
+    TempDir dir;
+    const std::string path = dir.file("old.db");
+    const std::string reference = dir.file("reference.db");
+    OracleDb(path).exec("CREATE TABLE t(id INTEGER PRIMARY KEY, x TEXT); INSERT INTO t VALUES (1,'a');"
+                        "ALTER TABLE t ADD COLUMN y INTEGER DEFAULT (CAST('1e5' AS INTEGER));"
+                        "CREATE UNIQUE INDEX idx ON t(y)");
+    std::filesystem::copy_file(path, reference);
+    OracleDb expected(reference);
+    expected.exec(sql);
+    sqlio_db* db = nullptr;
+    ASSERT_EQ(sqlio_open_v2(path.c_str(), &db, SQLIO_OPEN_READWRITE, nullptr), SQLIO_OK);
+    EXPECT_EQ(query(db, "SELECT y FROM t"), (Rows{{"1"}}));
+    EXPECT_EQ(run(db, sql), SQLIO_OK);
+    sqlio_close(db);
+    OracleDb actual(path);
+    for (const char* read : {"SELECT * FROM t NOT INDEXED", "SELECT y, id FROM t INDEXED BY idx ORDER BY y"}) {
+      EXPECT_EQ(actual.query(read), expected.query(read));
+    }
+    EXPECT_EQ(actual.integrity_check(), "ok");
   }
 }
 
