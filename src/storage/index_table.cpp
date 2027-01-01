@@ -13,6 +13,7 @@ using sqlite_format::Value;
 
 constexpr Status kPendingCommit(StatusCode::kMisuse, "an earlier commit's changes are still pending");
 constexpr Status kReadOnlyIndex(StatusCode::kUnsupported, "the file is read-only for sqlio");
+constexpr Status kNoRoot(StatusCode::kMisuse, "a created index's commit gave it no root page");
 constexpr Status kReverseBound(StatusCode::kUnsupported, "a reverse index scan to a prefix's end");
 
 
@@ -23,6 +24,7 @@ std::string index_key_of(const IndexDefinition& index, const std::vector<Value>&
 }
 
 Result<std::optional<std::vector<Value>>> BtreeIndexBase::entry_of(std::string_view key) {
+  if (definition_.root == 0) return std::optional<std::vector<Value>>();  // created, not committed yet
   Result<std::vector<Value>> probe = sqlite_format::decode_index_key(key, definition_.key);
   if (!probe.ok()) return probe.status();
   Result<std::optional<std::vector<Value>>> found =
@@ -45,6 +47,7 @@ Result<std::optional<std::string>> BtreeIndexBase::get(std::string_view key) {
 
 Result<TableBase::Rows> BtreeIndexBase::scan(const KeyRange& range, std::size_t max_rows) {
   Rows result;
+  if (definition_.root == 0) return result;  // created, not committed yet
   std::vector<Value> probe;  // empty: before every entry
   btree::IndexSeek seek = range.reverse ? btree::IndexSeek::kBefore : btree::IndexSeek::kAtOrAfter;
   const std::optional<std::string>& from = range.reverse ? range.end : range.start;
@@ -83,6 +86,7 @@ Status BtreeIndexBase::begin_commit() {
 
 Status BtreeIndexBase::apply(const StagedWrites& writes) {
   if (!writable_) return kReadOnlyIndex;
+  if (definition_.root == 0) return kNoRoot;
   for (const auto& write : writes) {
     Result<std::optional<std::vector<Value>>> old = entry_of(write.first);
     if (!old.ok()) return old.status();
@@ -103,9 +107,10 @@ Status BtreeIndexBase::apply(const StagedWrites& writes) {
 
 void BtreeIndexBase::abandon() noexcept { pager_.discard(); }
 
-std::unique_ptr<VersionedTable> open_index_table(Pager& pager, IndexDefinition index, bool writable) {
-  const std::uint32_t format = pager.header().schema_format == 0 ? 4 : pager.header().schema_format;
-  return std::make_unique<VersionedTable>(std::make_unique<BtreeIndexBase>(pager, std::move(index), writable, format));
+std::unique_ptr<VersionedTable> open_index_table(Pager& pager, IndexDefinition index, bool writable,
+                                                 std::uint32_t schema_format) {
+  return std::make_unique<VersionedTable>(
+      std::make_unique<BtreeIndexBase>(pager, std::move(index), writable, schema_format));
 }
 
 }  // namespace sqlio

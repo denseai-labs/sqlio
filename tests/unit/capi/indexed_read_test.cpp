@@ -1,7 +1,8 @@
 // The tables with indexes of files SQLite wrote (roadmap M6-6c): read as
 // SQLite reads them, from their own b-tree; written since M6-5a, which
-// keeps their indexes in step (index_write_test.cpp), DROP TABLE refused
-// until M6-5b. SQLite finds the file and the indexes intact afterwards.
+// keeps their indexes in step (index_write_test.cpp), dropped with their
+// indexes since M6-5b. SQLite finds the file and the indexes intact
+// afterwards.
 
 #include "sqlio/sqlio.h"
 
@@ -111,7 +112,7 @@ TEST(IndexedReadTest, TheTablesWithIndexesOfASqliteFileReadAsInSqlite) {
   }
 }
 
-TEST(IndexedReadTest, OnlyTheirDropWaitsAndTheFileStaysIntact) {
+TEST(IndexedReadTest, TheyAreDroppedWithTheirIndexesAndTheFileStaysIntact) {
   TempDir dir;
   const std::string path = dir.file("indexed.db");
   write_file(path);
@@ -122,20 +123,14 @@ TEST(IndexedReadTest, OnlyTheirDropWaitsAndTheFileStaysIntact) {
   }
   sqlio_db* db = nullptr;
   ASSERT_EQ(sqlio_open_v2(path.c_str(), &db, SQLIO_OPEN_READWRITE, nullptr), SQLIO_OK);
-  // DROP TABLE of a table with indexes waits for M6-5b; its writes run
-  // since M6-5a (index_write_test.cpp compares them with SQLite's).
-  for (const char* sql : {"DROP TABLE t1", "DROP TABLE IF EXISTS t3"}) {
-    SCOPED_TRACE(sql);
-    std::string message;
-    EXPECT_EQ(run(db, sql, &message), SQLIO_ERROR);
-    EXPECT_NE(message.find("M6-5b"), std::string::npos) << message;
-  }
-  // In a transaction, the refused statement fails alone; the other writes commit.
+  // DROP TABLE of a table with indexes takes its indexes with it (M6-5b),
+  // in a transaction with other writes.
   ASSERT_EQ(run(db, "BEGIN"), SQLIO_DONE);
   ASSERT_EQ(run(db, "INSERT INTO plain VALUES (2, 'q')"), SQLIO_DONE);
-  EXPECT_EQ(run(db, "DROP TABLE t3"), SQLIO_ERROR);
+  ASSERT_EQ(run(db, "DROP TABLE t3"), SQLIO_DONE);
   ASSERT_EQ(run(db, "INSERT INTO plain SELECT a + 100, b FROM t1 WHERE a < 10"), SQLIO_DONE);
   ASSERT_EQ(run(db, "COMMIT"), SQLIO_DONE);
+  ASSERT_EQ(run(db, "DROP TABLE t2"), SQLIO_DONE);
   ASSERT_EQ(run(db, "DELETE FROM plain WHERE a = 1"), SQLIO_DONE);
   EXPECT_EQ(query(db, "SELECT a FROM plain ORDER BY a"),
             (Rows{{"2"}, {"101"}, {"102"}, {"103"}, {"104"}, {"105"}, {"106"}, {"107"}, {"108"}, {"109"}}));
@@ -146,6 +141,7 @@ TEST(IndexedReadTest, OnlyTheirDropWaitsAndTheFileStaysIntact) {
   EXPECT_EQ(theirs.query(kReads[0]), before);
   EXPECT_EQ(theirs.query("SELECT a FROM t1 INDEXED BY t1_b WHERE b = 'b5' ORDER BY a"),
             theirs.query("SELECT a FROM t1 NOT INDEXED WHERE b = 'b5' ORDER BY a"));
+  EXPECT_EQ(theirs.query("SELECT name FROM sqlite_master WHERE tbl_name IN ('t2', 't3')"), Rows{});
   EXPECT_EQ(theirs.query("SELECT count(*) FROM plain"), (Rows{{"10"}}));
 }
 

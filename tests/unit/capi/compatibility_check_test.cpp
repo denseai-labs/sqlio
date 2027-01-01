@@ -89,9 +89,9 @@ const Case kCases[] = {
      "CREATE TABLE t(a INTEGER PRIMARY KEY, b); CREATE INDEX t_b ON t(b); CREATE TABLE u(a, b UNIQUE);"
      "CREATE TABLE plain(a)",
      true,
-     // Written, their indexes with them, since M6-5a; not dropped until M6-5b.
-     {{"t", "limited"}, {"u", "limited"}, {"plain", "writable"}},
-     {{"t", "M6-5b (index DDL)"}, {"u", "M6-5b (index DDL)"}}},
+     // Written, their indexes with them, since M6-5a; dropped with them since M6-5b.
+     {{"t", "writable"}, {"u", "writable"}, {"plain", "writable"}},
+     {{"t", ""}, {"u", ""}}},
     {"constraints",  // written since M6-4
      "CREATE TABLE t(a, b NOT NULL DEFAULT 0); CREATE TABLE c(a CHECK (a > 0), CONSTRAINT k CHECK (a < 9))", true,
      {{"t", "writable"}, {"c", "writable"}}, {{"t", ""}, {"c", ""}}},
@@ -174,7 +174,8 @@ const Case kCases[] = {
      {{"main", "not planned yet (file format, ADR-0007)"},
       {"t", "not planned yet (file format, ADR-0007)"}}},
     {"ANALYZE", "CREATE TABLE t(a); INSERT INTO t VALUES (1); CREATE INDEX i ON t(a); ANALYZE", true,
-     {{"t", "limited"}, {"sqlite_stat1", "unreadable"}}, {{"sqlite_stat1", "not planned yet (ANALYZE)"}}},
+     {{"t", "limited"}, {"sqlite_stat1", "unreadable"}},  // not dropped
+     {{"t", "not planned yet (ANALYZE)"}, {"sqlite_stat1", "not planned yet (ANALYZE)"}}},
 };
 
 TEST(CompatibilityCheckTest, TheReportMatchesWhatStatementsDo) {
@@ -228,6 +229,19 @@ TEST(CompatibilityCheckTest, TheReportMatchesWhatStatementsDo) {
                                   r.reason.find("whose DEFAULT") != std::string::npos;
       EXPECT_EQ(wrote(inserted), r.access == "writable" || (r.access == "limited" && !insert_limited))
           << r.reason << " (" << inserted << ")";
+      ASSERT_EQ(run(db, "ROLLBACK"), SQLIO_DONE);
+      // DROP TABLE: a writable table is dropped, its indexes with it; one
+      // the report limits for it is not (other tables may be: DROP writes
+      // none of their rows).
+      const bool drop_limited = r.reason.find("dropping a table") != std::string::npos;
+      ASSERT_EQ(run(db, "BEGIN"), SQLIO_DONE);
+      const int dropped = run(db, "DROP TABLE " + quoted(r.name));
+      if (r.access == "writable") {
+        EXPECT_EQ(dropped, SQLIO_DONE) << r.reason;
+      }
+      if (drop_limited) {
+        EXPECT_EQ(dropped, SQLIO_ERROR) << r.reason;  // UNSUPPORTED
+      }
       ASSERT_EQ(run(db, "ROLLBACK"), SQLIO_DONE);
     }
     // What a limited table still does, and a read-only one does not.

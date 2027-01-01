@@ -31,6 +31,10 @@ class BtreeIndexBase final : public TableBase {
       : pager_(pager), definition_(std::move(definition)), writable_(writable), schema_format_(schema_format) {}
 
   const IndexDefinition& definition() const noexcept { return definition_; }
+  // An index a transaction creates (M6-5b) has no tree, and no entries,
+  // until its commit gives it a root page (root 0 takes it back).
+  PageNumber root() const noexcept { return definition_.root; }
+  void attach(PageNumber root) noexcept { definition_.root = root; }
 
   // The entry the key names (its columns and rowid), as a record; nullopt
   // if the index has none. CORRUPT for a key that is not an encoding.
@@ -58,9 +62,10 @@ class BtreeIndexBase final : public TableBase {
 // The key of an entry (its column values, then the rowid) in `index`.
 std::string index_key_of(const IndexDefinition& index, const std::vector<sqlite_format::Value>& entry);
 
-// A durable VersionedTable for `index`; between commits (it reads the
-// file's header).
-std::unique_ptr<VersionedTable> open_index_table(Pager& pager, IndexDefinition index, bool writable);
+// A durable VersionedTable for `index` (root 0: one a transaction creates);
+// `schema_format` the file's.
+std::unique_ptr<VersionedTable> open_index_table(Pager& pager, IndexDefinition index, bool writable,
+                                                 std::uint32_t schema_format);
 
 }  // namespace sqlio
 

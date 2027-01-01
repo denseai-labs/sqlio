@@ -47,10 +47,17 @@ struct CatalogEntry {
   // Which object this is, in memory only: a table dropped and created again
   // under its name, even in one transaction, is another object (M4-5).
   std::uint64_t object_id = 0;
+  // A table's indexes by name, in the order they were made (sqlite_schema's
+  // at open, then CREATE TABLE's automatic ones and each CREATE INDEX), in
+  // memory only (M6-5b; ADR-0011): CREATE INDEX and DROP INDEX change the
+  // table's entry, so a transaction that wrote the table with the indexes
+  // it read conflicts with them, and each transaction keeps the indexes
+  // its snapshot and its own DDL give.
+  std::vector<std::string> indexes = {};
 
   friend bool operator==(const CatalogEntry& a, const CatalogEntry& b) {
     return a.type == b.type && a.name == b.name && a.table_name == b.table_name && a.root_page == b.root_page &&
-           a.sql == b.sql && a.object_id == b.object_id;
+           a.sql == b.sql && a.object_id == b.object_id && a.indexes == b.indexes;
   }
 };
 

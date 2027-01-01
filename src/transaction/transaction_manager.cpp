@@ -248,6 +248,14 @@ const StagedWrites* Transaction::own_writes(const VersionedTable* table) const {
   return &it->second;
 }
 
+const StagedWrites* Transaction::validated_writes(const VersionedTable* table) const {
+  if (const StagedWrites* own = own_writes(table)) return own;
+  for (auto it = discarded_.rbegin(); it != discarded_.rend(); ++it) {
+    if (it->first == table) return &it->second;
+  }
+  return nullptr;
+}
+
 void Transaction::use_table(const VersionedTable& table) {
   kept_tables_.reserve(kept_tables_.size() + 1);  // may throw: no change
   const auto inserted = tables_.emplace(table.id(), &table);  // may throw: no change
@@ -274,13 +282,19 @@ void Transaction::discard_writes(VersionedTable& table) {
     }
     journal_.push_back(std::move(dropped));
   }
-  writes_.erase(&table);
+  const auto writes = writes_.find(&table);
+  if (writes == writes_.end()) return;
+  // ROLLBACK TO takes this entry back with the journal's (which has its
+  // table_writes exactly when there is one).
+  discarded_.emplace_back(&table, std::move(writes->second));
+  writes_.erase(writes);
 }
 
 void Transaction::begin_statement() {
   check_active();
   SQLIO_CHECK(!in_statement_, "statements do not nest");
   undo_.clear();
+  statement_unique_reads_ = unique_reads_.size();
   in_statement_ = true;
 }
 
@@ -338,6 +352,7 @@ void Transaction::rollback_statement() {
     // its commit fails (kNoMemory); it can only roll back.
     writes_.clear();
     inserts_.clear();
+    discarded_.clear();
     broken_ = true;
     undo_.clear();
     in_statement_ = false;
@@ -348,7 +363,7 @@ void Transaction::rollback_statement() {
 std::size_t Transaction::savepoint() {
   check_active();
   SQLIO_CHECK(!in_statement_, "a savepoint is not taken inside a statement");
-  savepoints_.push_back(SavepointMark{journal_.size(), inserted_rowids_});
+  savepoints_.push_back(SavepointMark{journal_.size(), unique_reads_.size(), inserted_rowids_});
   return savepoints_.size() - 1;
 }
 
@@ -362,7 +377,10 @@ void Transaction::rollback_to(std::size_t savepoint) {
     while (journal_.size() > mark.journal) {
       const Journaled& last = journal_.back();
       if (last.dropped) {
-        if (last.table_writes) writes_[last.undo.table] = *last.table_writes;
+        if (last.table_writes) {
+          writes_[last.undo.table] = *last.table_writes;
+          discarded_.pop_back();
+        }
         if (last.table_inserts) inserts_[last.undo.table] = *last.table_inserts;
       } else {
         apply_undo(last.undo);
@@ -370,6 +388,7 @@ void Transaction::rollback_to(std::size_t savepoint) {
       journal_.pop_back();
     }
     inserted_rowids_ = mark.inserted_rowids;
+    take_back_unique_reads(mark.unique_reads);
   } catch (...) {
     // Out of memory half way: what is left must never commit, as after a
     // failed rollback_statement. The marks stay, so that the session's
@@ -406,9 +425,14 @@ void Transaction::apply_undo(const Undo& undo) {
   }
 }
 
+void Transaction::take_back_unique_reads(std::size_t from) noexcept {
+  for (std::size_t i = from; i < unique_reads_.size(); ++i) unique_reads_[i].taken_back = true;
+}
+
 void Transaction::undo_statement() {
   for (auto it = undo_.rbegin(); it != undo_.rend(); ++it) apply_undo(*it);
   undo_.clear();
+  take_back_unique_reads(statement_unique_reads_);
   in_statement_ = false;
 }
 
@@ -607,7 +631,7 @@ Status Transaction::insert_unique(VersionedTable& table, const KeyRange& unique,
   if (!at_snapshot.error.ok()) return at_snapshot.error;
   // Bookkeeping with the strong guarantee: undo on std::bad_alloc.
   remember(table, key);
-  unique_reads_.push_back(UniqueRead{&table, unique, key});
+  unique_reads_.push_back(UniqueRead{&table, unique, key, false});
   try {
     std::set<std::string, std::less<>>* inserted_keys = at_snapshot.found ? nullptr : &inserts_for(table);
     const bool added = inserted_keys != nullptr && inserted_keys->insert(key).second;
@@ -708,6 +732,7 @@ void TransactionManager::finish(Transaction& txn, Transaction::State state, bool
   txn.unique_reads_.clear();
   txn.writes_.clear();
   txn.inserts_.clear();
+  txn.discarded_.clear();
   txn.tables_.clear();
   txn.kept_tables_.clear();  // may free a table nobody else holds (memory only)
   txn.snapshot_.release();
@@ -983,21 +1008,35 @@ Status TransactionManager::validate_and_install(Transaction& txn, Timestamp snap
       if (newest.cts > snapshot) record_failure(table_writes.first, write.first);
     }
   }
+  // ...and none DROP TABLE discarded (a conflict: the table is gone).
+  for (const auto& table_writes : txn.discarded_) {
+    for (const auto& write : table_writes.second) {
+      const VersionInfo newest = table_writes.first->newest_accepted(write.first);
+      if (!newest.error.ok()) return newest.error;
+      if (newest.cts > snapshot) other_failure = true;
+    }
+  }
 
   // Step 3, unique keys (ADR-0011 "Uniqueness"): no unique key this
-  // transaction inserted (and still holds) was taken by another commit
-  // since; a live entry there is a lost insert race, a tombstone is absent.
+  // transaction inserted was taken by another commit since (deleted by it
+  // since or not: the insert succeeded); a live entry there is a lost
+  // insert race, a tombstone is absent. An insert taken back is a read of
+  // the range, which such an entry fails as a conflict (its own key too).
   bool unique_failure = false;
   for (const Transaction::UniqueRead& unique : txn.unique_reads_) {
-    const StagedWrites* own = txn.own_writes(unique.table);
-    const std::optional<std::string>* staged = own == nullptr ? nullptr : own->find(unique.key);
-    if (staged == nullptr || !staged->has_value()) continue;  // taken back since
+    const StagedWrites* own = txn.validated_writes(unique.table);
     if (expired && unique.table->durable()) return kExpiredCommit;  // as for reads above
+    const std::string_view mine = unique.taken_back ? std::string_view() : std::string_view(unique.key);
     const Result<std::optional<VersionedTable::Row>> taken =
-        first_other_live(*unique.table, unique.range, kNewestTimestamp, nullptr, own, unique.key,
+        first_other_live(*unique.table, unique.range, kNewestTimestamp, nullptr, own, mine,
                          kNewestTimestamp);  // an own delete's key changed since: step 3's conflict
     if (!taken.ok()) return taken.status();
-    if (taken.value()) unique_failure = true;
+    if (!taken.value()) continue;
+    if (unique.taken_back) {
+      other_failure = true;
+    } else {
+      unique_failure = true;
+    }
   }
 
   // Step 4: classify. CONSTRAINT only if every failure is about a key this

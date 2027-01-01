@@ -327,11 +327,30 @@ Result<TableDefinition> table_definition(Pager& pager, const std::string& name) 
   // so their automatic indexes would never match anyway.
   if (!parsed.ok() || !parsed.value().keys_resolved || parsed.value().without_rowid) return kUnmatched;
   const schemadef::TableSchema& t = parsed.value();
-
-  TableDefinition table;
+  Result<TableDefinition> defined = definition_of(t, sqlite_format::effective_schema_format(pager.header()) >= 4);
+  if (!defined.ok()) return defined.status();
+  TableDefinition table = std::move(defined).value();
   table.name = entry->name;
   table.root = static_cast<PageNumber>(entry->root_page);
-  table.honours_desc = sqlite_format::effective_schema_format(pager.header()) >= 4;
+  // The indexes in sqlite_schema's order: automatic ones by their number,
+  // each number once and every one present; explicit ones parsed.
+  std::set<std::size_t> automatic_numbers;
+  for (const SchemaEntry& e : schema.value()) {
+    if (e.type != "index" || !schemadef::same_name(e.table_name, table.name)) continue;
+    Result<IndexDefinition> index = index_definition(table, t, e.name, e.sql);
+    if (!index.ok()) return index.status();
+    if (e.sql.empty() && !automatic_numbers.insert(automatic_number(table.name, e.name)).second) return kUnmatched;
+    index.value().root = static_cast<PageNumber>(e.root_page);
+    table.indexes.push_back(std::move(index).value());
+  }
+  if (automatic_numbers.size() != t.automatic_indexes.size()) return kUnmatched;
+  return table;
+}
+
+Result<TableDefinition> definition_of(const schemadef::TableSchema& t, bool honours_desc) {
+  TableDefinition table;
+  table.name = t.name;
+  table.honours_desc = honours_desc;
   table.rowid_alias = t.rowid_alias;
   for (const schemadef::ColumnSchema& c : t.columns) {
     Collation collation = Collation::kBinary;
@@ -340,40 +359,37 @@ Result<TableDefinition> table_definition(Pager& pager, const std::string& name) 
     table.collations.push_back(collation);
     table.has_default.push_back(c.has_default);
   }
-  // The indexes in sqlite_schema's order: automatic ones by their number,
-  // each number once and every one present; explicit ones parsed.
-  std::size_t automatic_seen = 0;
-  std::set<std::size_t> automatic_numbers;
-  for (const SchemaEntry& e : schema.value()) {
-    if (e.type != "index" || !schemadef::same_name(e.table_name, table.name)) continue;
-    IndexDefinition index;
-    if (e.sql.empty()) {  // sqlite_autoindex_<table>_<n>
-      const std::string prefix = "sqlite_autoindex_" + table.name + "_";
-      if (e.name.compare(0, prefix.size(), prefix) != 0) return kUnmatched;
-      // A plain decimal number, without leading zeros, each used once.
-      const std::string digits = e.name.substr(prefix.size());
-      if (digits.empty() || digits.size() > 9 || digits[0] == '0' ||
-          !std::all_of(digits.begin(), digits.end(), [](char c) { return c >= '0' && c <= '9'; })) {
-        return kUnmatched;
-      }
-      const std::size_t n = static_cast<std::size_t>(std::stoul(digits));
-      if (n > t.automatic_indexes.size() || !automatic_numbers.insert(n).second) return kUnmatched;
-      index.name = e.name;
-      index.unique = true;
-      index.primary = t.automatic_indexes[n - 1].primary;
-      if (!to_index(t.automatic_indexes[n - 1].parts, table, &index)) return kUnmatched;
-      ++automatic_seen;
-    } else {
-      Result<IndexDefinition> explicit_index = parse_index(table, e.sql);
-      if (!explicit_index.ok()) return explicit_index.status();
-      index = std::move(explicit_index).value();
-      index.name = e.name;
-    }
-    index.root = static_cast<PageNumber>(e.root_page);
-    table.indexes.push_back(std::move(index));
-  }
-  if (automatic_seen != t.automatic_indexes.size()) return kUnmatched;
   return table;
+}
+
+std::size_t automatic_number(const std::string& table, const std::string& index) {
+  // A plain decimal number, without leading zeros: 0 for anything else.
+  const std::string prefix = "sqlite_autoindex_" + table + "_";
+  if (index.compare(0, prefix.size(), prefix) != 0) return 0;
+  const std::string digits = index.substr(prefix.size());
+  if (digits.empty() || digits.size() > 9 || digits[0] == '0' ||
+      !std::all_of(digits.begin(), digits.end(), [](char c) { return c >= '0' && c <= '9'; })) {
+    return 0;
+  }
+  return static_cast<std::size_t>(std::stoul(digits));
+}
+
+Result<IndexDefinition> index_definition(const TableDefinition& table, const schemadef::TableSchema& schema,
+                                         const std::string& name, const std::string& sql) {
+  IndexDefinition index;
+  if (sql.empty()) {  // sqlite_autoindex_<table>_<n>
+    const std::size_t n = automatic_number(table.name, name);
+    if (n == 0 || n > schema.automatic_indexes.size()) return kUnmatched;
+    index.unique = true;
+    index.primary = schema.automatic_indexes[n - 1].primary;
+    if (!to_index(schema.automatic_indexes[n - 1].parts, table, &index)) return kUnmatched;
+  } else {
+    Result<IndexDefinition> explicit_index = parse_index(table, sql);
+    if (!explicit_index.ok()) return explicit_index.status();
+    index = std::move(explicit_index).value();
+  }
+  index.name = name;
+  return index;
 }
 
 }  // namespace sqlio

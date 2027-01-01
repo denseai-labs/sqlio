@@ -16,7 +16,7 @@ namespace {
 // The engine's messages the report repeats, as binder.cpp, executor.cpp and
 // pragma.cpp word them.
 constexpr const char* kDefaultInsert = "an INSERT leaving out a column whose DEFAULT is not supported";
-constexpr const char* kIndexedDrop = "a table with indexes is not dropped before M6-5b";
+constexpr const char* kStatDrop = "dropping a table of a database with sqlite_stat tables is not supported";
 constexpr const char* kUnenforced =
     "writing a table joined by a foreign key while foreign_keys is on is not supported until M6-11";
 constexpr const char* kUtf16 = "SQL on a UTF-16 database is not supported";
@@ -45,7 +45,6 @@ struct Lift {
   const char* task;
 };
 constexpr Lift kLifts[] = {
-    {"a table with indexes", "M6-5b (index DDL)"},
     {"writing a table with ON CONFLICT clauses", "M6-10 (ON CONFLICT)"},
     {"a CHECK of the table is not supported", "M6.5-6 (built-in functions)"},
     {"an INSERT leaving out a column whose DEFAULT", "M6.5-6 (built-in functions)"},
@@ -67,6 +66,7 @@ constexpr Lift kLifts[] = {
     {"collation in ", "not planned yet (only BINARY, NOCASE and RTRIM)"},
     {"collations other than", "not planned yet (only BINARY, NOCASE and RTRIM)"},
     {"the sqlite_stat tables", "not planned yet (ANALYZE)"},
+    {"dropping a table of a database with sqlite_stat", "not planned yet (ANALYZE)"},
     {"sqlite_sequence is kept by sqlio", "none needed (AUTOINCREMENT's counters, kept by sqlio)"},
     {"SQL on a UTF-16 database", "not planned yet (file format, ADR-0007)"},
     {"UTF-16 text encoding", "not planned yet (file format, ADR-0007)"},
@@ -125,6 +125,14 @@ Result<FileCheck> check_database(Database& db, Transaction& txn) {
     }
     return k;
   };
+  // database.cpp's DROP TABLE refusal in a database with statistics
+  // (SQLite would delete the table's rows of them, sqlite3ClearStatTables).
+  bool statistics = false;
+  for (const catalog::CatalogEntry& e : entries.value()) {
+    statistics = statistics || (e.type == "table" && e.name.size() == 12 &&
+                                schemadef::same_name(std::string_view(e.name).substr(0, 11), "sqlite_stat") &&
+                                e.name[11] >= '1' && e.name[11] <= '4');
+  }
   for (const catalog::CatalogEntry& e : entries.value()) {
     if (e.type != "table" || schemadef::is_virtual_table(e.sql)) continue;
     Result<std::shared_ptr<const schemadef::TableSchema>> t = db.table_definition(e.sql);
@@ -170,9 +178,7 @@ Result<FileCheck> check_database(Database& db, Transaction& txn) {
         default_refused = default_refused || b.constraints->default_status[j].code() == StatusCode::kUnsupported;
       }
       if (default_refused) limit.write.emplace_back(kDefaultInsert);
-      // database.cpp's DROP TABLE refusal (M6-5b lifts it).
-      Result<std::optional<ResolvedTable>> resolved = db.resolve_table(txn, e.name);
-      if (resolved.ok() && resolved.value() && !resolved.value()->indexes.empty()) limit.write.emplace_back(kIndexedDrop);
+      if (statistics) limit.write.emplace_back(kStatDrop);
       if (joined_tables.count(key(e.name)) != 0) limit.write.emplace_back(kUnenforced);
     }
     // The executor runs no SQL on a UTF-16 database (exec::run_select,

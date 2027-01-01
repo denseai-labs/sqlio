@@ -122,15 +122,20 @@ class Transaction {
   // fails at once with kConstraint (the entry observed is recorded as a
   // read); otherwise the range is recorded and checked again at commit,
   // where an entry another transaction committed there meanwhile and that
-  // is live fails it with kConstraint, as a lost insert race. A range whose
-  // insert the transaction took back (statement rollback, ROLLBACK TO, a
-  // later delete) is not checked. kSnapshotTooOld once the snapshot has
-  // expired.
+  // is live fails it with kConstraint, as a lost insert race, also when the
+  // transaction deleted the entry since or dropped its table
+  // (discard_writes): the insert was observed, and it would have failed in
+  // commit order. A range whose insert a statement rollback or ROLLBACK TO
+  // took back stays checked as a read, as the statement's other reads do:
+  // a live entry committed there since fails the commit with kConflict.
+  // kSnapshotTooOld once the snapshot has expired.
   Status insert_unique(VersionedTable& table, const KeyRange& unique, std::string key, std::string value);
 
   // Forgets this transaction's writes to `table` (DROP TABLE of a table it
   // wrote, M4-5: the dropped table's pages are freed at commit, so nothing
-  // may be written to them).
+  // may be written to them). They are still validated at commit: a key
+  // written, or a unique key inserted, that another transaction committed
+  // since fails it, as the statement that wrote it would have.
   void discard_writes(VersionedTable& table);
   // A statement's own changes (docs/sql/spec.md §2.6, roadmap M4-7): from
   // begin_statement() the transaction remembers what each write replaced,
@@ -273,13 +278,23 @@ class Transaction {
   bool exclusive_ = false;  // holds the exclusive-writer token while active
   std::vector<ReadEntry> reads_;
   std::vector<ScanEntry> scans_;
-  // insert_unique's ranges, each with the key it inserted (commit step 3).
+  // insert_unique's ranges, each with the key it inserted (commit step 3);
+  // a taken-back one (statement rollback, ROLLBACK TO) is a read.
   struct UniqueRead {
     VersionedTable* table;
     KeyRange range;
     std::string key;
+    bool taken_back = false;
   };
+  void take_back_unique_reads(std::size_t from) noexcept;
   std::vector<UniqueRead> unique_reads_;
+  std::size_t statement_unique_reads_ = 0;  // unique_reads_ when the statement began
+  // discard_writes' tables and what they held, oldest first: validated at
+  // commit, never applied.
+  std::vector<std::pair<VersionedTable*, StagedWrites>> discarded_;
+  // The writes a commit validates for `table`: its own, or what
+  // discard_writes took from it.
+  const StagedWrites* validated_writes(const VersionedTable* table) const;
   std::map<VersionedTable*, StagedWrites, TableOrder> writes_;
   // Keys written by insert() (and not deleted since), per table.
   std::map<VersionedTable*, std::set<std::string, std::less<>>, TableOrder> inserts_;
@@ -303,6 +318,7 @@ class Transaction {
   // write since the oldest mark replaced, oldest first.
   struct SavepointMark {
     std::size_t journal = 0;
+    std::size_t unique_reads = 0;
     std::map<VersionedTable*, std::int64_t, TableOrder> inserted_rowids;
   };
   struct Journaled {

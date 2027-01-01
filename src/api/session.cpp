@@ -52,6 +52,15 @@ bool writes(sql::StatementKind kind) {
 
 bool binds(sql::StatementKind kind) { return kind == sql::StatementKind::kSelect || writes(kind); }
 
+// DDL that writes the catalog: refused where nothing may be written, as a write is.
+bool ddl(sql::StatementKind kind) {
+  return kind == sql::StatementKind::kCreateTable || kind == sql::StatementKind::kDropTable ||
+         kind == sql::StatementKind::kCreateIndex || kind == sql::StatementKind::kDropIndex;
+}
+
+// A schema name other than main, as prepare_drop refuses one.
+Status main_schema_only(const std::string& schema);
+
 constexpr Status kTooManyAssignments(StatusCode::kError, "too many columns in set list");
 
 // A CREATE TABLE that SQLite cannot code under SQLITE_LIMIT_LENGTH or COLUMN:
@@ -87,6 +96,13 @@ Status check_create_limits(Database& db, Transaction& txn, const sql::CreateTabl
   if (too_wide) return Status(StatusCode::kError, "too many columns");
   if (columns < 5) return kTooManyAssignments;
   return exec::kValueTooBig;
+}
+
+Status main_schema_only(const std::string& schema) {
+  if (!schema.empty() && !schemadef::same_name(schema, "main")) {
+    return schemadef::same_name(schema, "temp") ? kTempSchema : kUnknownDatabase;
+  }
+  return Status::Ok();
 }
 
 Status prepare_drop(Database& db, Transaction& txn, const sql::DropTable& drop, const SessionOptions& options) {
@@ -154,8 +170,7 @@ Result<std::unique_ptr<Statement>> Session::prepare(std::string_view sql, std::s
   }
   statement->pragma_generation_ = pragma_generation_;
   statement->foreign_keys_at_prepare_ = pragma_flags_.foreign_keys;
-  const bool ddl = st.kind == sql::StatementKind::kCreateTable || st.kind == sql::StatementKind::kDropTable;
-  if (binds(st.kind) || ddl) {
+  if (binds(st.kind) || ddl(st.kind)) {
     // Names resolved now, as SQLite prepares: in the open transaction, or a
     // read transaction of its own (committed: it wrote nothing).
     std::unique_ptr<Transaction> temporary;
@@ -170,6 +185,11 @@ Result<std::unique_ptr<Statement>> Session::prepare(std::string_view sql, std::s
       if (checked.ok()) checked = check_create_limits(db_, *txn, st.create_table, statement->text_, options_);
     } else if (st.kind == sql::StatementKind::kDropTable) {
       checked = prepare_drop(db_, *txn, st.drop_table, options_);
+    } else if (st.kind == sql::StatementKind::kCreateIndex) {
+      checked = db_.check_create_index(*txn, st.create_index, statement->text_);
+    } else if (st.kind == sql::StatementKind::kDropIndex) {
+      checked = main_schema_only(st.drop_index.index.schema);
+      if (checked.ok()) checked = db_.check_drop_index(*txn, st.drop_index.index.name, st.drop_index.if_exists);
     } else {
       checked = statement->bind_in(*txn);
     }
@@ -180,7 +200,7 @@ Result<std::unique_ptr<Statement>> Session::prepare(std::string_view sql, std::s
     // be written (a read-only session or file), a write is refused when it
     // runs, before any refusal of the table it writes: SQLITE_READONLY, as
     // SQLite's prepare accepts the statement (Statement::step).
-    const bool write = writes(st.kind) || st.kind == sql::StatementKind::kDropTable;
+    const bool write = writes(st.kind) || (ddl(st.kind) && st.kind != sql::StatementKind::kCreateTable);
     const bool nothing_written = options_.read_only || !db_.writable().ok();
     const bool deferred = checked.detail() == StatusDetail::kReadOnly ||
                           (nothing_written && write && checked.code() == StatusCode::kUnsupported);
@@ -662,7 +682,7 @@ Result<bool> Statement::start() {
   if (session_.options_.read_only) return kReadOnlyConnection;  // it never changed anything to count
   // In a file that may not be written, a write is refused before anything
   // else of it is checked, as SQLite's OP_Transaction refuses it.
-  if (writes(st.kind) || st.kind == sql::StatementKind::kDropTable) {
+  if (writes(st.kind) || (ddl(st.kind) && st.kind != sql::StatementKind::kCreateTable)) {
     const Status writable = db.writable();
     if (!writable.ok()) return writable;
   }
@@ -719,6 +739,39 @@ Status Statement::run_in(Transaction& txn, exec::WriteResult* result) {
   }
   if (st.kind == sql::StatementKind::kDropTable) {
     return note_schema_change(db.drop_table(txn, st.drop_table.table.name, st.drop_table.if_exists));
+  }
+  if (st.kind == sql::StatementKind::kDropIndex) {
+    const Status schema = main_schema_only(st.drop_index.index.schema);
+    if (!schema.ok()) return schema;
+    return note_schema_change(db.drop_index(txn, st.drop_index.index.name, st.drop_index.if_exists));
+  }
+  if (st.kind == sql::StatementKind::kCreateIndex) {
+    // Its catalog entries, then its entries from the table's rows (a UNIQUE
+    // index with two rows of one key fails): one statement, taken back whole.
+    txn.begin_statement();
+    bool created = false;
+    Status status = Status::Ok();
+    try {
+      status = db.create_index(txn, st.create_index, text_, &created);
+      if (status.ok() && created) {
+        exec::Context c;
+        c.db = &db;
+        c.txn = &txn;
+        c.interrupted = &session_.interrupted_;
+        c.max_value_size = session_.options_.max_value_size;
+        c.max_result_buffer = session_.options_.max_result_buffer;
+        status = exec::build_index(c, st.create_index.table, st.create_index.index.name);
+      }
+    } catch (...) {
+      txn.rollback_statement();
+      throw;
+    }
+    if (!status.ok()) {
+      txn.rollback_statement();
+      return status;
+    }
+    txn.end_statement();
+    return note_schema_change(status);
   }
   const Status bound = bind_in(txn);
   if (!bound.ok()) return bound;

@@ -670,8 +670,11 @@ TEST(DdlTest, CreateTableRefusesWhatTheSubsetDoesNotCover) {
       {"CREATE TABLE \"SQLITE_\"(a)", StatusCode::kError},
       {"CREATE TABLE t(a, A)", StatusCode::kError},
       {"CREATE TABLE t(a PRIMARY KEY, b PRIMARY KEY)", StatusCode::kError},
-      {"CREATE TABLE t(a UNIQUE)", StatusCode::kUnsupported},
-      {"CREATE TABLE t(a, UNIQUE(a))", StatusCode::kUnsupported},
+      {"CREATE TABLE uq1(a UNIQUE)", StatusCode::kOk},
+      {"CREATE TABLE uq2(a, UNIQUE(a))", StatusCode::kOk},
+      {"CREATE TABLE uq3(a UNIQUE COLLATE nosuch)", StatusCode::kError},
+      {"CREATE TABLE uq4(a, UNIQUE(a COLLATE nosuch))", StatusCode::kError},
+      {"CREATE TABLE uq5(a, UNIQUE(a + 1))", StatusCode::kError},
       {"CREATE TABLE t(a REFERENCES u)", StatusCode::kUnsupported},
       {"CREATE TABLE t(a, FOREIGN KEY (a) REFERENCES u)", StatusCode::kUnsupported},
       {"CREATE TABLE t(a AS (1))", StatusCode::kUnsupported},
@@ -686,7 +689,7 @@ TEST(DdlTest, CreateTableRefusesWhatTheSubsetDoesNotCover) {
       {"CREATE TABLE t(a CHECK (a GLOB 'x'))", StatusCode::kUnsupported},
       {"CREATE TABLE t(a DEFAULT (hex(1)))", StatusCode::kUnsupported},
       {"CREATE TABLE da(a DEFAULT (abs(1, 2)))", StatusCode::kOk},  // refused by an INSERT leaving it out, as in SQLite
-      {"CREATE TABLE t(a TEXT PRIMARY KEY)", StatusCode::kUnsupported},
+      {"CREATE TABLE pk1(a TEXT PRIMARY KEY)", StatusCode::kOk},
       {"CREATE TABLE t(a INTEGER, PRIMARY KEY(a) ON CONFLICT FAIL)", StatusCode::kUnsupported},
       {"CREATE TABLE t(a INTEGER PRIMARY KEY) WITHOUT ROWID", StatusCode::kUnsupported},
       {"CREATE TABLE t(a INTEGER) STRICT", StatusCode::kUnsupported},
@@ -704,8 +707,8 @@ TEST(DdlTest, CreateTableRefusesWhatTheSubsetDoesNotCover) {
 }
 
 // In a file SQLite wrote: new tables get objects of their own beside the
-// loaded ones; a table with an index is not dropped yet (M6), an index is
-// no table, and SQLite's own column limit holds. (A view makes a file
+// loaded ones; a table with an index is dropped with it (M6-5b), an index
+// is no table, and SQLite's own column limit holds. (A view makes a file
 // read-only for sqlio.)
 TEST(DdlTest, DdlInAFileSqliteWrote) {
   TempDir dir;
@@ -721,10 +724,12 @@ TEST(DdlTest, DdlInAFileSqliteWrote) {
   {
     auto db = open_db(vfs, path);
     auto txn = db->manager().begin();
-    EXPECT_EQ(db->drop_table(*txn, "indexed", false).code(), StatusCode::kUnsupported);
     EXPECT_EQ(db->drop_table(*txn, "indexed_y", false).code(), StatusCode::kError);
     EXPECT_EQ(db->create_table(*txn, "CREATE TABLE indexed_y(z)").code(), StatusCode::kError);
     EXPECT_EQ(db->create_table(*txn, "CREATE TABLE IF NOT EXISTS indexed_y(z)").code(), StatusCode::kError);
+    // Its indexes go with it (M6-5b): then the name is free.
+    require_ok(db->drop_table(*txn, "indexed", false), "drop indexed");
+    require_ok(db->create_table(*txn, "CREATE TABLE indexed_y(z)"), "the index's name, freed");
     EXPECT_EQ(db->create_table(*txn, "CREATE TABLE A(z)").code(), StatusCode::kError);
     std::string wide = "CREATE TABLE wide(c0";
     for (int i = 1; i <= 2000; ++i) wide += ", c" + std::to_string(i);

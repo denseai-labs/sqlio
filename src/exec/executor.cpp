@@ -9,6 +9,7 @@
 #include "format/sqlite_codec.h"
 #include "sql/value.h"
 #include "storage/index_table.h"
+#include "transaction/bind_table.h"
 #include "storage/key_range.h"
 #include "storage/rowid.h"
 
@@ -987,6 +988,42 @@ Status delete_rows(const Context& c, WriteResult* out) {
 }
 
 }  // namespace
+
+Status build_index(const Context& c, const std::string& table_name, const std::string& index_name) {
+  if (c.db->text_encoding() != 1) return kUtf16;
+  Result<std::optional<ResolvedTable>> resolved = c.db->resolve_table(*c.txn, table_name);
+  if (!resolved.ok()) return resolved.status();
+  if (!resolved.value()) return kNoRows;
+  const ResolvedTable& r = *resolved.value();
+  if (r.table == nullptr) return r.table_status;
+  const sql::BindTable table = bind_table_of(r);
+  TableRows t;
+  t.table = &table;
+  t.rows = r.table;
+  t.schema_format = c.db->schema_format();
+  for (const ResolvedIndex& index : r.indexes) {
+    if (schemadef::same_name(index.definition.name, index_name)) t.indexes.push_back(index);
+  }
+  if (t.indexes.size() != 1) return Status(StatusCode::kMisuse, "the index to build is not the table's");
+  KeyRange range = KeyRange::all();
+  Row row;
+  for (;;) {
+    const Status interrupted = check_interrupt(c);
+    if (!interrupted.ok()) return interrupted;
+    const Result<VersionedTable::ScanBatch> batch = c.txn->scan(*t.rows, range, kBatch);
+    if (!batch.ok()) return batch.status();
+    for (const VersionedTable::Row& stored : batch.value().rows) {
+      const Result<std::int64_t> rowid = decode_rowid(stored.key);
+      if (!rowid.ok()) return rowid.status();
+      Status status = decode_row(table, rowid.value(), stored.value, &row);
+      if (!status.ok()) return status;
+      status = write_index_entries(c, t, nullptr, &row);
+      if (!status.ok()) return status;
+    }
+    if (!batch.value().more) return Status::Ok();
+    range = range.resume_after(batch.value().resume_key);
+  }
+}
 
 Result<std::unique_ptr<Query>> run_select(const Context& context) {
   auto query = std::make_unique<SelectQuery>(context, context.bound->select);

@@ -25,10 +25,14 @@ std::string catalog_key(std::string_view type, std::string_view name) {
 }
 
 std::string encode_entry(const CatalogEntry& entry) {
+  std::vector<Value> names;
+  names.reserve(entry.indexes.size());
+  for (const std::string& name : entry.indexes) names.push_back(Value::of_text(name));
   return sqlite_format::encode_record({Value::of_text(entry.type), Value::of_text(entry.name),
                                        Value::of_text(entry.table_name), Value::of_integer(entry.root_page),
                                        Value::of_text(entry.sql),
-                                       Value::of_integer(static_cast<std::int64_t>(entry.object_id))});
+                                       Value::of_integer(static_cast<std::int64_t>(entry.object_id)),
+                                       Value::of_blob(sqlite_format::encode_record(names))});
 }
 
 Result<CatalogEntry> decode_entry(std::string_view value) {
@@ -36,13 +40,21 @@ Result<CatalogEntry> decode_entry(std::string_view value) {
       sqlite_format::decode_record(reinterpret_cast<const std::uint8_t*>(value.data()), value.size());
   if (!record.ok()) return record.status();
   const std::vector<Value>& v = record.value();
-  if (v.size() != 6 || v[0].type != Value::Type::kText || v[1].type != Value::Type::kText ||
+  if (v.size() != 7 || v[0].type != Value::Type::kText || v[1].type != Value::Type::kText ||
       v[2].type != Value::Type::kText || v[3].type != Value::Type::kInteger || v[4].type != Value::Type::kText ||
-      v[5].type != Value::Type::kInteger) {
+      v[5].type != Value::Type::kInteger || v[6].type != Value::Type::kBlob) {
     return kBadEntry;
   }
-  return CatalogEntry{v[0].bytes, v[1].bytes, v[2].bytes, v[3].integer, v[4].bytes,
-                      static_cast<std::uint64_t>(v[5].integer)};
+  const auto names =
+      sqlite_format::decode_record(reinterpret_cast<const std::uint8_t*>(v[6].bytes.data()), v[6].bytes.size());
+  if (!names.ok()) return names.status();
+  CatalogEntry entry{v[0].bytes, v[1].bytes, v[2].bytes, v[3].integer, v[4].bytes,
+                     static_cast<std::uint64_t>(v[5].integer), {}};
+  for (const Value& name : names.value()) {
+    if (name.type != Value::Type::kText) return kBadEntry;
+    entry.indexes.push_back(name.bytes);
+  }
+  return entry;
 }
 
 // --- CatalogBase ------------------------------------------------------------------------
@@ -178,10 +190,19 @@ void CatalogBase::abandon() noexcept {
 
 Result<std::unique_ptr<Catalog>> Catalog::load(const std::vector<SchemaEntry>& schema) {
   std::map<std::string, std::string> rows;
+  // Each table's indexes in sqlite_schema's order.
+  std::map<std::string, std::vector<std::string>> indexes;  // by the table's key
+  for (const SchemaEntry& entry : schema) {
+    if (entry.type == "index") indexes[catalog_key("table", entry.table_name)].push_back(entry.name);
+  }
   std::uint64_t object_id = 0;
   for (const SchemaEntry& entry : schema) {
     std::string key = catalog_key(entry.type, entry.name);
-    const CatalogEntry e{entry.type, entry.name, entry.table_name, entry.root_page, entry.sql, ++object_id};
+    CatalogEntry e{entry.type, entry.name, entry.table_name, entry.root_page, entry.sql, ++object_id, {}};
+    if (entry.type == "table") {
+      const auto found = indexes.find(key);
+      if (found != indexes.end()) e.indexes = found->second;
+    }
     if (!rows.emplace(std::move(key), encode_entry(e)).second) return kDuplicateName;
   }
   auto base = std::make_unique<CatalogBase>(std::move(rows));

@@ -19,18 +19,18 @@
 # - not-for-sqlite: a skipif sqlite / onlyif <other engine> record.
 #
 # No record fails (M4-11b).
-evidence/in1.test pass=10 skip=204 fail=0 not-for-sqlite=4
+evidence/in1.test pass=66 skip=148 fail=0 not-for-sqlite=4
 evidence/in2.test pass=48 skip=5 fail=0 not-for-sqlite=1
-evidence/slt_lang_aggfunc.test pass=4 skip=76 fail=0 not-for-sqlite=1
-evidence/slt_lang_createtrigger.test pass=4 skip=22 fail=0 not-for-sqlite=1
-evidence/slt_lang_createview.test pass=4 skip=19 fail=0 not-for-sqlite=2
-evidence/slt_lang_dropindex.test pass=4 skip=4 fail=0 not-for-sqlite=0
-evidence/slt_lang_droptable.test pass=4 skip=8 fail=0 not-for-sqlite=0
-evidence/slt_lang_droptrigger.test pass=4 skip=8 fail=0 not-for-sqlite=1
-evidence/slt_lang_dropview.test pass=4 skip=9 fail=0 not-for-sqlite=0
-evidence/slt_lang_reindex.test pass=4 skip=3 fail=0 not-for-sqlite=3
+evidence/slt_lang_aggfunc.test pass=13 skip=67 fail=0 not-for-sqlite=1
+evidence/slt_lang_createtrigger.test pass=5 skip=21 fail=0 not-for-sqlite=1
+evidence/slt_lang_createview.test pass=5 skip=18 fail=0 not-for-sqlite=2
+evidence/slt_lang_dropindex.test pass=8 skip=0 fail=0 not-for-sqlite=0
+evidence/slt_lang_droptable.test pass=12 skip=0 fail=0 not-for-sqlite=0
+evidence/slt_lang_droptrigger.test pass=5 skip=7 fail=0 not-for-sqlite=1
+evidence/slt_lang_dropview.test pass=5 skip=8 fail=0 not-for-sqlite=0
+evidence/slt_lang_reindex.test pass=5 skip=2 fail=0 not-for-sqlite=3
 evidence/slt_lang_replace.test pass=6 skip=8 fail=0 not-for-sqlite=2
-evidence/slt_lang_update.test pass=4 skip=23 fail=0 not-for-sqlite=0
+evidence/slt_lang_update.test pass=18 skip=9 fail=0 not-for-sqlite=0
 random/expr/slt_good_0.test pass=4835 skip=5177 fail=0 not-for-sqlite=5414
 random/expr/slt_good_1.test pass=5646 skip=4366 fail=0 not-for-sqlite=3871
 random/expr/slt_good_10.test pass=4591 skip=5421 fail=0 not-for-sqlite=5811
@@ -44,5 +44,5 @@ random/expr/slt_good_106.test pass=4598 skip=5414 fail=0 not-for-sqlite=5871
 select1.test pass=506 skip=525 fail=0 not-for-sqlite=0
 select2.test pass=500 skip=531 fail=0 not-for-sqlite=0
 select3.test pass=1559 skip=1792 fail=0 not-for-sqlite=0
-select4.test pass=1018 skip=2839 fail=0 not-for-sqlite=0
+select4.test pass=1043 skip=2814 fail=0 not-for-sqlite=0
 select5.test pass=704 skip=732 fail=0 not-for-sqlite=0

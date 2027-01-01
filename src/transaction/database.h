@@ -15,6 +15,7 @@
 #include "sql/binder.h"
 #include "storage/schema.h"
 #include "storage/durable_table.h"
+#include "storage/index_table.h"
 #include "storage/storage.h"
 #include "storage/versioned_table.h"
 #include "transaction/commit_log.h"
@@ -115,8 +116,10 @@ class Database final : private catalog::CatalogFiles {
 
   // CREATE TABLE `create` (parsed from `text`): ERROR for what SQLite
   // refuses (a name taken, a reserved name, duplicate columns, ...);
-  // UNSUPPORTED outside spec §2.1 (constraints other than the rowid's
-  // PRIMARY KEY, WITHOUT ROWID, STRICT, another schema); CONFLICT if a
+  // UNSUPPORTED outside spec §2.1 (foreign keys, conflict clauses,
+  // generated columns, WITHOUT ROWID, STRICT, another schema); UNIQUE and a
+  // PRIMARY KEY that is not the rowid get automatic indexes, staged with
+  // the table (M6-5b); CONFLICT if a
   // concurrent commit created the name; a no-op for IF NOT EXISTS when the
   // table exists.
   Status create_table(Transaction& txn, const sql::CreateTable& create, std::string_view text);
@@ -124,9 +127,24 @@ class Database final : private catalog::CatalogFiles {
   Status create_table(Transaction& txn, std::string_view sql);
 
   // DROP TABLE [IF EXISTS] `name`: ERROR if there is no such table (unless
-  // `if_exists`) or for sqlite_schema and sqlite_sequence; UNSUPPORTED for a
-  // table with indexes (M6-5). Forgets `txn`'s writes to the table.
+  // `if_exists`) or for sqlite_schema and sqlite_sequence; its indexes go
+  // with it (M6-5b). Forgets `txn`'s writes to the table and its indexes.
   Status drop_table(Transaction& txn, const std::string& name, bool if_exists);
+
+  // CREATE INDEX (M6-5b; ADR-0011), as sqlite3CreateIndex checks it: the
+  // index's catalog entry and the table's (its list of indexes) staged, and
+  // an index table without a tree, which the caller fills from the table's
+  // rows (exec::build_index) and a commit gives its root page. Sets
+  // `*created` false for IF NOT EXISTS on an existing index. ERROR for what
+  // SQLite refuses (no such table or column, a name taken, a view or an
+  // sqlite_ table, an unknown collation: SQLITE_ERROR_MISSING_COLLSEQ);
+  // UNSUPPORTED for a partial index or one on an expression (ADR-0011).
+  Status create_index(Transaction& txn, const sql::CreateIndex& create, std::string_view text, bool* created);
+  Status check_create_index(Transaction& txn, const sql::CreateIndex& create, std::string_view text);
+  // DROP INDEX [IF EXISTS]: ERROR if there is no such index, or for an
+  // automatic one (a UNIQUE's or PRIMARY KEY's).
+  Status drop_index(Transaction& txn, const std::string& name, bool if_exists);
+  Status check_drop_index(Transaction& txn, const std::string& name, bool if_exists);
 
   // The checks of create_table and drop_table without their writes, so
   // that preparing a DDL statement fails as SQLite's prepare does (M4-8).
@@ -223,6 +241,13 @@ class Database final : private catalog::CatalogFiles {
 
   // The catalog entry `name` as last committed (installed), or nullopt.
   Result<std::optional<catalog::CatalogEntry>> committed_entry(const std::string& name);
+  // `resolved`'s indexes as `txn` sees them (its entry names them), their
+  // tables held by `txn`; a definition sqlio cannot match leaves none and
+  // the table unwritable.
+  Status resolve_indexes(Transaction& txn, const TableBase* base, ResolvedTable* resolved);
+  // The table of index `entry`, opened once (by object id, in tables_).
+  Result<std::shared_ptr<VersionedTable>> index_object(const catalog::CatalogEntry& entry,
+                                                       const IndexDefinition& definition, bool writable);
   // The definition parsed from `sql`, cached by text.
   Result<std::shared_ptr<const schemadef::TableSchema>> schema_of(const std::string& sql);
   // The CHECK and DEFAULT expressions of the table `sql` defines as
@@ -250,6 +275,12 @@ class Database final : private catalog::CatalogFiles {
   // commit mutex, so no commit is dropping or attaching meanwhile.
   void release_unreachable_tables();
   Status drop_table_impl(Transaction& txn, const std::string& name, bool if_exists, bool apply);
+  Status create_index_impl(Transaction& txn, const sql::CreateIndex& create, std::string_view text, bool apply,
+                           bool* created);
+  Status drop_index_impl(Transaction& txn, const std::string& name, bool if_exists, bool apply);
+  // Stages index `entry` (root 0) of a table whose entry the caller writes:
+  // its catalog entry and its table, registered without a tree.
+  Status stage_new_index(Transaction& txn, const catalog::CatalogEntry& entry, IndexDefinition definition);
 
   Vfs* vfs_ = nullptr;
   std::string path_;
@@ -264,14 +295,13 @@ class Database final : private catalog::CatalogFiles {
   // writes take it.
   std::mutex tables_mutex_;
   std::map<std::uint64_t, std::shared_ptr<VersionedTable>> tables_;
-  // Each table's indexes, by the table's object id (their tables are in
-  // tables_ too, by their own object ids), opened with it (object_table).
-  std::map<std::uint64_t, std::vector<std::pair<IndexDefinition, std::shared_ptr<VersionedTable>>>> table_indexes_;
   std::map<std::uint64_t, BtreeTableBase*> created_bases_;  // tables created by transactions
+  std::map<std::uint64_t, BtreeIndexBase*> created_indexes_;  // indexes created by transactions (M6-5b)
   // The current commit's catalog changes, to undo if it fails (under the
   // commit mutex).
   std::vector<VersionedTable*> dropped_now_;
   std::vector<BtreeTableBase*> attached_now_;
+  std::vector<BtreeIndexBase*> attached_indexes_now_;
   sqlite_format::Writability writability_;
   std::uint32_t text_encoding_ = 1;
   std::uint32_t schema_format_ = 4;

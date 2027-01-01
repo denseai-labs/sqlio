@@ -7,6 +7,7 @@
 #include "core/result.h"
 #include "format/compare.h"
 #include "format/database_header.h"
+#include "schema/table_schema.h"
 #include "storage/pager.h"
 
 #include <cstdint>
@@ -61,6 +62,7 @@ Result<FileBlockers> file_blockers(Pager& pager);
 
 // --- Table and index definitions for writing (roadmap M3-8b) --------------------
 
+
 // One index of a table: which table columns make its key, in order (-1 is
 // the rowid, for an INTEGER PRIMARY KEY column), and how each compares.
 struct IndexDefinition {
@@ -93,6 +95,23 @@ struct TableDefinition {
 // (SQLite ignores it in formats 1-3). NOT_FOUND if there is no such table;
 // UNSUPPORTED if the definitions cannot be matched with the schema.
 Result<TableDefinition> table_definition(Pager& pager, const std::string& name);
+
+// The definition of the table `table` defines, without its indexes or root
+// (M6-5b: a table's indexes as a transaction sees them); DESC in its
+// indexes kept when `honours_desc` (schema format 4). UNSUPPORTED for a
+// collation sqlio has not.
+Result<TableDefinition> definition_of(const schemadef::TableSchema& table, bool honours_desc);
+
+// Index `name` of `table` (whose definition `schema` is), as
+// table_definition matches it: `sql` its CREATE INDEX text, or empty for
+// an automatic index, sqlite_autoindex_<table>_<n>, whose key is the
+// table's n-th UNIQUE or PRIMARY KEY. Without its root. UNSUPPORTED when it
+// cannot be matched.
+Result<IndexDefinition> index_definition(const TableDefinition& table, const schemadef::TableSchema& schema,
+                                         const std::string& name, const std::string& sql);
+
+// The n of sqlite_autoindex_<table>_<n>, or 0 for another name.
+std::size_t automatic_number(const std::string& table, const std::string& index);
 
 // The key columns of an index defined by `sql` (CREATE [UNIQUE] INDEX ...)
 // on `table`; UNSUPPORTED if it is not an index on plain columns of that

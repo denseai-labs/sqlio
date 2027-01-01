@@ -3,6 +3,7 @@
 #include "core/test_points.h"
 #include "storage/btree_write.h"
 #include "storage/durable_table.h"
+#include "schema/index_schema.h"
 #include "storage/index_table.h"
 #include "storage/schema.h"
 #include "transaction/bind_table.h"
@@ -22,6 +23,9 @@ constexpr Status kClosed(StatusCode::kMisuse, "the database is closed");
 constexpr Status kNoSuchTable(StatusCode::kNotFound, "no such table");
 constexpr Status kDroppedTable(StatusCode::kSnapshotTooOld, "the table was dropped by a later commit");
 constexpr Status kIndexNotInCatalog(StatusCode::kCorrupt, "an index of the table is not in the catalog");
+constexpr Status kUnmatchedIndexes(StatusCode::kUnsupported, "an index of the table is not supported");
+constexpr Status kKeyExpression(StatusCode::kError, "expressions prohibited in PRIMARY KEY and UNIQUE constraints");
+constexpr Status kPartialIndex(StatusCode::kUnsupported, "partial indexes are not supported");
 constexpr const char* kSequenceSql = "CREATE TABLE sqlite_sequence(name,seq)";  // SQLite's exact text
 constexpr Status kReadOnly(StatusCode::kUnsupported, StatusDetail::kReadOnly, "the database is read-only");
 constexpr Status kNotCreateTable(StatusCode::kMisuse, "not a CREATE TABLE statement");
@@ -143,18 +147,71 @@ Result<std::optional<ResolvedTable>> Database::resolve_table(Transaction& txn, c
     txn.hold(*table.value());  // before `table` goes: a DDL statement may let the database's reference go
     resolved.table = table.value().get();
     if (const TableBase* base = table.value()->base()) resolved.write_status = base->write_refusal();
-    std::lock_guard<std::mutex> guard(tables_mutex_);
-    const auto indexes = table_indexes_.find(resolved.entry.object_id);
-    if (indexes != table_indexes_.end()) {
-      for (const auto& index : indexes->second) {
-        txn.hold(*index.second);
-        resolved.indexes.push_back(ResolvedIndex{index.second.get(), index.first});
-      }
-    }
+    const Status indexed = resolve_indexes(txn, table.value()->base(), &resolved);
+    if (!indexed.ok()) return indexed;
   } else {
     resolved.table_status = table.status();
   }
   return std::optional<ResolvedTable>(std::move(resolved));
+}
+
+Status Database::resolve_indexes(Transaction& txn, const TableBase* base, ResolvedTable* resolved) {
+  // The table's indexes as the transaction sees them (ADR-0011): named by
+  // its entry, each entry a point read the transaction validates.
+  if (resolved->entry.indexes.empty()) return Status::Ok();
+  const auto* table_base = dynamic_cast<const BtreeTableBase*>(base);
+  const bool writable = table_base == nullptr || table_base->writable();
+  Result<TableDefinition> table = definition_of(*resolved->schema, schema_format_ >= 4);
+  if (!table.ok()) {
+    resolved->write_status = kUnmatchedIndexes;
+    return Status::Ok();
+  }
+  table.value().name = resolved->entry.name;
+  for (const std::string& name : resolved->entry.indexes) {
+    const Result<std::optional<catalog::CatalogEntry>> found = find_in_catalog(txn, *catalog_, name);
+    if (!found.ok()) return found.status();
+    if (!found.value() || found.value()->type != "index") return kIndexNotInCatalog;
+    catalog::CatalogEntry entry = std::move(*found.value());
+    if (entry.root_page == 0) entry.root_page = catalog_->created_root(entry.object_id).value_or(0);
+    Result<IndexDefinition> definition = index_definition(table.value(), *resolved->schema, entry.name, entry.sql);
+    if (!definition.ok()) {  // a file sqlio does not write anyway (classify_file)
+      resolved->write_status = kUnmatchedIndexes;
+      resolved->indexes.clear();
+      return Status::Ok();
+    }
+    definition.value().root = static_cast<PageNumber>(entry.root_page);
+    Result<std::shared_ptr<VersionedTable>> index = index_object(entry, definition.value(), writable);
+    if (!index.ok()) return index.status();
+    txn.hold(*index.value());
+    resolved->indexes.push_back(ResolvedIndex{index.value().get(), std::move(definition).value()});
+  }
+  return Status::Ok();
+}
+
+Result<std::shared_ptr<VersionedTable>> Database::index_object(const catalog::CatalogEntry& entry,
+                                                               const IndexDefinition& definition, bool writable) {
+  {
+    std::lock_guard<std::mutex> guard(tables_mutex_);
+    const auto it = tables_.find(entry.object_id);
+    if (it != tables_.end()) return it->second;
+  }
+  // A committed index, opened between commits as object_table opens a
+  // table (one a transaction creates is registered by it).
+  std::shared_ptr<VersionedTable> result;
+  const Status status = manager_->run_exclusive([&]() -> Status {
+    if (closed_) return kClosed;
+    std::lock_guard<std::mutex> guard(tables_mutex_);
+    const auto it = tables_.find(entry.object_id);
+    if (it != tables_.end()) {
+      result = it->second;
+      return Status::Ok();
+    }
+    result = std::shared_ptr<VersionedTable>(open_index_table(*storage_.pager, definition, writable, schema_format_));
+    tables_.emplace(entry.object_id, result);
+    return Status::Ok();
+  });
+  if (!status.ok()) return status;
+  return result;
 }
 
 Result<std::vector<catalog::CatalogEntry>> Database::schema_entries(Transaction& txn) {
@@ -252,26 +309,9 @@ Result<std::shared_ptr<VersionedTable>> Database::object_table(const catalog::Ca
     if (!newest.value() || newest.value()->object_id != entry.object_id) return kDroppedTable;
     Result<std::unique_ptr<VersionedTable>> table = open_durable_table(*storage_.pager, entry.name);
     if (!table.ok()) return table.status();
-    // Its indexes, each a table of its own (M6-5a), by their catalog entries.
-    std::vector<std::pair<IndexDefinition, std::shared_ptr<VersionedTable>>> indexes;
-    std::vector<std::uint64_t> index_ids;
-    if (const auto* base = dynamic_cast<const BtreeTableBase*>(table.value()->base())) {
-      if (base->definition()) {
-        for (const IndexDefinition& index : base->definition()->indexes) {
-          const Result<std::optional<catalog::CatalogEntry>> found = committed_entry(index.name);
-          if (!found.ok()) return found.status();
-          if (!found.value() || found.value()->type != "index") return kIndexNotInCatalog;
-          indexes.emplace_back(index, std::shared_ptr<VersionedTable>(
-                                          open_index_table(*storage_.pager, index, base->writable())));
-          index_ids.push_back(found.value()->object_id);
-        }
-      }
-    }
     std::lock_guard<std::mutex> guard(tables_mutex_);
     result = std::shared_ptr<VersionedTable>(std::move(table).value());
     tables_.emplace(entry.object_id, result);
-    for (std::size_t i = 0; i < indexes.size(); ++i) tables_.emplace(index_ids[i], indexes[i].second);
-    table_indexes_[entry.object_id] = std::move(indexes);
     return Status::Ok();
   });
   if (!status.ok()) return status;
@@ -426,21 +466,17 @@ Status Database::create_table_impl(Transaction& txn, const sql::CreateTable& cre
   }
   const Status writable = check_writable();
   if (!writable.ok()) return writable;
-  // The subset of spec §2.1: the rowid's PRIMARY KEY, NOT NULL, DEFAULT,
-  // CHECK and COLLATE (M6-4); UNIQUE, a PRIMARY KEY that is not the rowid
-  // (M6-5), foreign keys (M6-11), generated columns (M6.6-4) and ON
-  // CONFLICT (M6-10) are not.
-  const Status kUnique(StatusCode::kUnsupported, "UNIQUE constraints need an index (M6-5)");
+  // The subset of spec §2.1: any PRIMARY KEY, UNIQUE (M6-5b: automatic
+  // indexes), NOT NULL, DEFAULT, CHECK and COLLATE (M6-4); foreign keys
+  // (M6-11), generated columns (M6.6-4) and ON CONFLICT (M6-10) are not.
   const Status kForeignKeys(StatusCode::kUnsupported, "foreign keys are not supported");
   const Status kConflictClauses(StatusCode::kUnsupported, "conflict clauses are not supported");
   for (const sql::ColumnDefinition& c : create.columns) {
-    if (c.unique) return kUnique;
     if (c.references) return kForeignKeys;  // (DEFERRABLE alone defers no foreign key: SQLite ignores it)
     if (c.generated) return Status(StatusCode::kUnsupported, "generated columns are not supported");
     if (c.has_conflict_clause) return kConflictClauses;
   }
   for (const sql::TableConstraint& c : create.constraints) {
-    if (c.kind == sql::ConstraintKind::kUnique) return kUnique;
     if (c.kind == sql::ConstraintKind::kForeignKey) return kForeignKeys;
     if (c.has_conflict_clause) return kConflictClauses;
     for (const sql::OrderingTerm& term : c.terms) {
@@ -456,9 +492,6 @@ Status Database::create_table_impl(Transaction& txn, const sql::CreateTable& cre
   stored.append(text.substr(create.text_begin, create.text_end - create.text_begin));
   const Result<std::shared_ptr<const schemadef::TableSchema>> schema = schema_of(stored);
   if (!schema.ok()) return schema.status();  // duplicate columns, two keys, AUTOINCREMENT misplaced
-  if (schema.value()->has_primary_key && schema.value()->rowid_alias < 0) {
-    return Status(StatusCode::kUnsupported, "a PRIMARY KEY that is not the rowid needs an index (M6-5)");
-  }
   // As SQLite checks them while it creates the table: column by column a
   // DEFAULT not constant (sqlite3AddDefaultValue) and a collation there is
   // none of (sqlite3AddCollateType), then a CHECK with a parameter or an
@@ -482,6 +515,30 @@ Status Database::create_table_impl(Transaction& txn, const sql::CreateTable& cre
   if (constraints.value() != nullptr && !constraints.value()->checks_status.ok()) {
     return constraints.value()->checks_status;
   }
+  // The automatic indexes of a PRIMARY KEY that is not the rowid and of
+  // each UNIQUE (M6-5b), named and numbered as sqlite3CreateIndex makes
+  // them: sqlite_autoindex_<table>_<n>.
+  // sqlite3CreateIndex refuses an expression in a PRIMARY KEY or UNIQUE.
+  if (!schema.value()->keys_resolved) return kKeyExpression;
+  std::vector<IndexDefinition> automatic;
+  if (!schema.value()->automatic_indexes.empty()) {
+    for (const schemadef::IndexKey& key : schema.value()->automatic_indexes) {
+      for (const schemadef::KeyPart& part : key.parts) {
+        if (!sql::is_builtin_collation(part.collation)) {
+          return Status(StatusCode::kError, StatusDetail::kMissingCollation, "no such collation sequence");
+        }
+      }
+    }
+    Result<TableDefinition> table = definition_of(*schema.value(), schema_format_ >= 4);
+    if (!table.ok()) return table.status();
+    table.value().name = name;
+    for (std::size_t n = 1; n <= schema.value()->automatic_indexes.size(); ++n) {
+      Result<IndexDefinition> index =
+          index_definition(table.value(), *schema.value(), "sqlite_autoindex_" + name + "_" + std::to_string(n), "");
+      if (!index.ok()) return index.status();
+      automatic.push_back(std::move(index).value());
+    }
+  }
 
   if (!apply) return Status::Ok();
   // The first AUTOINCREMENT table brings sqlite_sequence with it in its
@@ -494,7 +551,8 @@ Status Database::create_table_impl(Transaction& txn, const sql::CreateTable& cre
     if (!sequence.ok()) return sequence.status();
     stage_sequence = !sequence.value().has_value();
   }
-  catalog::CatalogEntry entry{"table", name, name, 0, stored, catalog_->new_object_id()};
+  catalog::CatalogEntry entry{"table", name, name, 0, stored, catalog_->new_object_id(), {}};
+  for (const IndexDefinition& index : automatic) entry.indexes.push_back(index.name);
   std::string key = catalog::catalog_key("table", name);
   std::string value = catalog::encode_entry(entry);
   // The table first, the catalog row last: whatever throws on the way
@@ -516,6 +574,13 @@ Status Database::create_table_impl(Transaction& txn, const sql::CreateTable& cre
     }
   }
   txn.put(catalog_->table(), std::move(key), std::move(value));
+  // Its automatic indexes, created after it at commit (object ids grow), as
+  // SQLite writes their rows after the table's.
+  for (IndexDefinition& index : automatic) {
+    const catalog::CatalogEntry index_entry{"index", index.name, name, 0, "", catalog_->new_object_id(), {}};
+    const Status staged = stage_new_index(txn, index_entry, std::move(index));
+    if (!staged.ok()) return staged;
+  }
   if (stage_sequence) {
     // A later object id: created after the table at commit, SQLite's order.
     const catalog::CatalogEntry sequence{"table", "sqlite_sequence", "sqlite_sequence", 0, kSequenceSql,
@@ -558,15 +623,17 @@ Status Database::drop_table_impl(Transaction& txn, const std::string& name, bool
   // Its indexes, and statistics tables, from the whole catalog as the
   // transaction sees it (a scan it validates: a concurrent DDL then
   // conflicts with the drop).
+  std::vector<catalog::CatalogEntry> indexes;  // dropped with it, as SQLite drops them (M6-5b)
   KeyRange range = KeyRange::all();
   for (;;) {
     const Result<VersionedTable::ScanBatch> batch = txn.scan(catalog_->table(), range, 256);
     if (!batch.ok()) return batch.status();
     for (const auto& row : batch.value().rows) {
-      const Result<catalog::CatalogEntry> other = catalog::decode_entry(row.value);
+      Result<catalog::CatalogEntry> other = catalog::decode_entry(row.value);
       if (!other.ok()) return other.status();
       if (other.value().type == "index" && schemadef::same_name(other.value().table_name, entry.name)) {
-        return Status(StatusCode::kUnsupported, "a table with indexes is not dropped before M6-5b");
+        indexes.push_back(std::move(other).value());
+        continue;
       }
       // SQLite deletes the table's statistics with it (sqlite3ClearStatTables).
       const std::string& other_name = other.value().name;
@@ -581,7 +648,145 @@ Status Database::drop_table_impl(Transaction& txn, const std::string& name, bool
   }
   if (!apply) return Status::Ok();
   txn.erase(catalog_->table(), catalog::catalog_key("table", name));
-  // The transaction's writes to the table would go to freed pages.
+  for (const catalog::CatalogEntry& index : indexes) txn.erase(catalog_->table(), catalog::catalog_key("index", index.name));
+  // The transaction's writes to the table and its indexes would go to freed pages.
+  std::lock_guard<std::mutex> guard(tables_mutex_);
+  const auto it = tables_.find(entry.object_id);
+  if (it != tables_.end()) txn.discard_writes(*it->second);
+  for (const catalog::CatalogEntry& index : indexes) {
+    const auto index_table = tables_.find(index.object_id);
+    if (index_table != tables_.end()) txn.discard_writes(*index_table->second);
+  }
+  return Status::Ok();
+}
+
+Status Database::stage_new_index(Transaction& txn, const catalog::CatalogEntry& entry, IndexDefinition definition) {
+  definition.root = 0;
+  auto base = std::make_unique<BtreeIndexBase>(*storage_.pager, std::move(definition), true, schema_format_);
+  BtreeIndexBase* raw = base.get();
+  auto table = std::make_shared<VersionedTable>(std::unique_ptr<TableBase>(std::move(base)));
+  txn.hold(*table);  // until the transaction ends: nothing else reaches it before its commit
+  {
+    // created_indexes_ first, as create_table does with created_bases_.
+    std::lock_guard<std::mutex> guard(tables_mutex_);
+    created_indexes_.emplace(entry.object_id, raw);
+    try {
+      tables_.emplace(entry.object_id, std::move(table));
+    } catch (...) {
+      created_indexes_.erase(entry.object_id);
+      throw;
+    }
+  }
+  txn.put(catalog_->table(), catalog::catalog_key("index", entry.name), catalog::encode_entry(entry));
+  return Status::Ok();
+}
+
+Status Database::create_index(Transaction& txn, const sql::CreateIndex& create, std::string_view text, bool* created) {
+  return create_index_impl(txn, create, text, true, created);
+}
+
+Status Database::check_create_index(Transaction& txn, const sql::CreateIndex& create, std::string_view text) {
+  bool created = false;
+  return create_index_impl(txn, create, text, false, &created);
+}
+
+Status Database::create_index_impl(Transaction& txn, const sql::CreateIndex& create, std::string_view text, bool apply,
+                                   bool* created) {
+  *created = false;
+  if (closed_) return kClosed;
+  if (catalog_ == nullptr) return catalog_status_;
+  if (apply) release_unreachable_tables();
+  if (!create.index.schema.empty() && !schemadef::same_name(create.index.schema, "main")) {
+    if (schemadef::same_name(create.index.schema, "temp")) {
+      return Status(StatusCode::kUnsupported, "the temp schema is not supported");
+    }
+    return Status(StatusCode::kError, "unknown database");
+  }
+  // As sqlite3CreateIndex: the table, then the index's name, then its terms.
+  const Result<std::optional<catalog::CatalogEntry>> table = find_in_catalog(txn, *catalog_, create.table);
+  if (!table.ok()) return table.status();
+  if (!table.value() || table.value()->type == "index") return Status(StatusCode::kError, "no such table");
+  if (create.table.size() >= 7 && schemadef::same_name(std::string_view(create.table).substr(0, 7), "sqlite_")) {
+    return Status(StatusCode::kError, "table may not be indexed");
+  }
+  if (table.value()->type != "table") return Status(StatusCode::kError, "views may not be indexed");
+  const std::string& name = create.index.name;
+  if (name.size() >= 7 && schemadef::same_name(std::string_view(name).substr(0, 7), "sqlite_")) {
+    return Status(StatusCode::kError, "object name reserved for internal use");
+  }
+  const Result<std::optional<catalog::CatalogEntry>> existing = find_in_catalog(txn, *catalog_, name);
+  if (!existing.ok()) return existing.status();
+  if (existing.value()) {
+    if (existing.value()->type != "index") return Status(StatusCode::kError, "there is already a table of that name");
+    if (create.if_not_exists) return Status::Ok();
+    return Status(StatusCode::kError, "index already exists");
+  }
+  const Status writable = check_writable();
+  if (!writable.ok()) return writable;
+  // The text SQLite stores, and the key it gives.
+  std::string stored = create.unique ? "CREATE UNIQUE INDEX " : "CREATE INDEX ";
+  stored.append(text.substr(create.text_begin, create.text_end - create.text_begin));
+  const Result<std::shared_ptr<const schemadef::TableSchema>> schema = schema_of(table.value()->sql);
+  if (!schema.ok()) return schema.status();
+  const Result<schemadef::IndexSchema> parsed = schemadef::index_schema(stored);
+  if (!parsed.ok()) return parsed.status();
+  const Result<std::vector<schemadef::KeyPart>> key = schemadef::index_key(parsed.value(), *schema.value());
+  if (!key.ok()) return key.status();  // no such column (ERROR), an expression (UNSUPPORTED)
+  for (const schemadef::KeyPart& part : key.value()) {
+    if (!sql::is_builtin_collation(part.collation)) {
+      return Status(StatusCode::kError, StatusDetail::kMissingCollation, "no such collation sequence");
+    }
+  }
+  if (create.where != sql::kNoExpr) return kPartialIndex;
+  Result<TableDefinition> definition = definition_of(*schema.value(), schema_format_ >= 4);
+  if (!definition.ok()) return definition.status();
+  definition.value().name = table.value()->name;
+  Result<IndexDefinition> index = index_definition(definition.value(), *schema.value(), name, stored);
+  if (!index.ok()) return index.status();
+  if (!apply) return Status::Ok();
+  catalog::CatalogEntry table_entry = *table.value();
+  table_entry.indexes.push_back(name);
+  txn.put(catalog_->table(), catalog::catalog_key("table", table_entry.name), catalog::encode_entry(table_entry));
+  const catalog::CatalogEntry index_entry{"index", name, table_entry.name, 0, stored, catalog_->new_object_id(), {}};
+  const Status staged = stage_new_index(txn, index_entry, std::move(index).value());
+  if (!staged.ok()) return staged;
+  *created = true;
+  return Status::Ok();
+}
+
+Status Database::drop_index(Transaction& txn, const std::string& name, bool if_exists) {
+  return drop_index_impl(txn, name, if_exists, true);
+}
+
+Status Database::check_drop_index(Transaction& txn, const std::string& name, bool if_exists) {
+  return drop_index_impl(txn, name, if_exists, false);
+}
+
+Status Database::drop_index_impl(Transaction& txn, const std::string& name, bool if_exists, bool apply) {
+  if (closed_) return kClosed;
+  if (catalog_ == nullptr) return catalog_status_;
+  if (apply) release_unreachable_tables();
+  const Result<std::optional<catalog::CatalogEntry>> found = find_in_catalog(txn, *catalog_, name);
+  if (!found.ok()) return found.status();
+  if (!found.value() || found.value()->type != "index") {
+    return if_exists ? Status::Ok() : Status(StatusCode::kError, "no such index");
+  }
+  const catalog::CatalogEntry& entry = *found.value();
+  if (entry.sql.empty()) {
+    return Status(StatusCode::kError, "index associated with UNIQUE or PRIMARY KEY constraint cannot be dropped");
+  }
+  const Status writable = check_writable();
+  if (!writable.ok()) return writable;
+  const Result<std::optional<catalog::CatalogEntry>> table = find_in_catalog(txn, *catalog_, entry.table_name);
+  if (!table.ok()) return table.status();
+  if (!table.value()) return kIndexNotInCatalog;
+  if (!apply) return Status::Ok();
+  catalog::CatalogEntry table_entry = *table.value();
+  table_entry.indexes.erase(std::remove_if(table_entry.indexes.begin(), table_entry.indexes.end(),
+                                           [&](const std::string& n) { return schemadef::same_name(n, entry.name); }),
+                            table_entry.indexes.end());
+  txn.put(catalog_->table(), catalog::catalog_key("table", table_entry.name), catalog::encode_entry(table_entry));
+  txn.erase(catalog_->table(), catalog::catalog_key("index", entry.name));
   std::lock_guard<std::mutex> guard(tables_mutex_);
   const auto it = tables_.find(entry.object_id);
   if (it != tables_.end()) txn.discard_writes(*it->second);
@@ -597,11 +802,14 @@ void Database::release_unreachable_tables() {
     std::lock_guard<std::mutex> guard(tables_mutex_);
     for (auto it = tables_.begin(); it != tables_.end();) {
       const auto created = created_bases_.find(it->first);
-      const bool never_installed = created != created_bases_.end() && created->second->root() == 0;
+      const auto created_index = created_indexes_.find(it->first);
+      const bool never_installed = (created != created_bases_.end() && created->second->root() == 0) ||
+                                   (created_index != created_indexes_.end() && created_index->second->root() == 0);
       // use_count under tables_mutex_: object_table, the only way to the
       // object for a transaction that does not hold it, needs this mutex.
       if (it->second->dropped() || (never_installed && it->second.use_count() == 1)) {
         if (created != created_bases_.end()) created_bases_.erase(created);
+        if (created_index != created_indexes_.end()) created_indexes_.erase(created_index);
         released.insert(tables_.extract(it++));  // freed below, or by its last holder
       } else {
         ++it;
@@ -645,6 +853,7 @@ std::size_t Database::table_objects() {
 void Database::begin() noexcept {
   dropped_now_.clear();
   attached_now_.clear();
+  attached_indexes_now_.clear();
 }
 
 Status Database::drop(const catalog::CatalogEntry& entry) {
@@ -660,6 +869,7 @@ Status Database::drop(const catalog::CatalogEntry& entry) {
     table->set_dropped();
     dropped_now_.push_back(table);
   }
+  if (entry.type == "index") return btree::drop_index_in_schema(*storage_.pager, entry.name);  // nothing if gone with its table
   const Result<std::shared_ptr<const schemadef::TableSchema>> schema = schema_of(entry.sql);
   if (!schema.ok()) return schema.status();
   const Status dropped = btree::drop_table_in_schema(*storage_.pager, entry.name);
@@ -669,6 +879,20 @@ Status Database::drop(const catalog::CatalogEntry& entry) {
 }
 
 Result<std::int64_t> Database::create(const catalog::CatalogEntry& entry, std::vector<catalog::CatalogEntry>* also) {
+  if (entry.type == "index") {
+    // Its tree and schema row; its entries are applied after the catalog,
+    // with the commit's writes to its table (M6-5b).
+    const Result<PageNumber> root = btree::add_index_to_schema(*storage_.pager, entry.name, entry.table_name, entry.sql);
+    if (!root.ok()) return root.status();
+    std::lock_guard<std::mutex> guard(tables_mutex_);
+    const auto it = created_indexes_.find(entry.object_id);
+    if (it != created_indexes_.end()) {
+      attached_indexes_now_.reserve(attached_indexes_now_.size() + 1);
+      it->second->attach(root.value());
+      attached_indexes_now_.push_back(it->second);
+    }
+    return static_cast<std::int64_t>(root.value());
+  }
   if (schemadef::same_name(entry.name, "sqlite_sequence")) {
     // Staged with an AUTOINCREMENT table: the file has it already if that
     // table was created in this commit (below); otherwise (the table was
@@ -723,6 +947,8 @@ void Database::abandon() noexcept {
   storage_.pager->discard();
   for (VersionedTable* table : dropped_now_) table->undo_dropped();
   for (BtreeTableBase* base : attached_now_) base->attach(0, 0);
+  for (BtreeIndexBase* base : attached_indexes_now_) base->attach(0);
+  attached_indexes_now_.clear();
   dropped_now_.clear();
   attached_now_.clear();
 }
@@ -758,8 +984,8 @@ Status Database::close() {
   }
   std::lock_guard<std::mutex> guard(tables_mutex_);
   created_bases_.clear();
+  created_indexes_.clear();
   tables_.clear();
-  table_indexes_.clear();
   return status;
 }
 

@@ -70,6 +70,7 @@ std::string SqlGenerator::create(Table& t) {
         break;
       }
       case 4: s += " COLLATE " + pick(kCollations); break;
+      case 5: s += " UNIQUE"; break;  // an automatic index (M6-5b)
       default: break;
     }
   }
@@ -85,6 +86,21 @@ std::vector<std::string> SqlGenerator::schema() {
     Table t;
     t.name = "t" + std::to_string(created_++);
     out.push_back(create(t));
+    // Indexes of one or two columns, some UNIQUE, some DESC (M6-5b).
+    const unsigned indexes = below(3);
+    for (unsigned k = 0; k < indexes; ++k) {
+      const bool unique = chance(30);
+      std::string s = std::string(unique ? "CREATE UNIQUE INDEX " : "CREATE INDEX ") + t.name + "_i" + std::to_string(k) +
+                      " ON " + t.name + "(";
+      const std::string& first = pick(t.columns);
+      s += first;
+      if (chance(40)) s += " DESC";
+      if (t.columns.size() > 1 && chance(40)) {
+        const std::string& second = pick(t.columns);
+        s += ", " + second;
+      }
+      out.push_back(s + ")");
+    }
     tables_.push_back(std::move(t));
   }
   return out;
@@ -280,7 +296,10 @@ std::string SqlGenerator::select() {
     }
   }
   if (t != nullptr) {
-    s += " FROM " + quoted(t->name);
+    // NOT INDEXED on every table: SQLite reads in the rowid order sqlio
+    // reads in, rather than through an index (M6-5b), so the rows an error
+    // leaves before it, and which row fails first, stay comparable.
+    s += " FROM " + quoted(t->name) + " NOT INDEXED";
     if (chance(70)) s += " WHERE " + condition(t, 3);
   }
   if (chance(t != nullptr ? 50 : 15)) s += order_by(t, results, aliases);
@@ -289,8 +308,9 @@ std::string SqlGenerator::select() {
 
 // ORDER BY terms of every kind: expressions, columns, the rowid, result
 // numbers and aliases, under COLLATE and NULLS; a LIMIT and an OFFSET.
-// Without the rowid as a last term rows may tie, which both engines keep
-// in the order they were read in.
+// The rowid is always the last term of a table's ORDER BY: rows that tie
+// otherwise come in the order an engine read them, which differs once
+// SQLite reads a table through one of its indexes (M6-5b).
 std::string SqlGenerator::order_by(const Table* t, unsigned results, const std::vector<std::string>& aliases) {
   std::string s = " ORDER BY ";
   const unsigned terms = 1 + below(2);
@@ -317,7 +337,7 @@ std::string SqlGenerator::order_by(const Table* t, unsigned results, const std::
     if (chance(25)) s += " COLLATE " + pick(kCollations);
     s += pick({"", " ASC", " DESC", " NULLS FIRST", " NULLS LAST", " DESC NULLS FIRST", " DESC NULLS LAST"});
   }
-  if (t != nullptr && chance(60)) s += ", " + key_name(*t);
+  if (t != nullptr) s += ", " + key_name(*t);
   if (chance(35)) {
     if (chance(20)) {  // LIMIT offset, count
       s += " LIMIT " + pick({"0", "1", "2", "-3"});
@@ -345,7 +365,7 @@ std::string SqlGenerator::insert() {
     s += " SELECT " + key_name(from);
     s += " + " + std::to_string(below(50));
     for (std::size_t i = 0; i < t.columns.size(); ++i) s += ", " + expression(&from, 2);
-    s += " FROM " + from.name;
+    s += " FROM " + from.name + " NOT INDEXED";
     if (chance(50)) s += " WHERE " + condition(&from, 2);
     if (chance(30)) s += order_by(&from, static_cast<unsigned>(t.columns.size()) + 1, {});
     return s;
@@ -363,7 +383,7 @@ std::string SqlGenerator::insert() {
 
 std::string SqlGenerator::update() {
   const Table& t = table();
-  std::string s = "UPDATE " + t.name + " SET ";
+  std::string s = "UPDATE " + t.name + " NOT INDEXED SET ";
   if (chance(15)) {
     s += key_name(t);
     s += " = " + key_name(t);
@@ -382,7 +402,7 @@ std::string SqlGenerator::update() {
 
 std::string SqlGenerator::remove() {
   const Table& t = table();
-  std::string s = "DELETE FROM " + t.name;
+  std::string s = "DELETE FROM " + t.name + " NOT INDEXED";
   if (chance(85)) s += " WHERE " + condition(&t, 2);
   return s;
 }

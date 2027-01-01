@@ -29,6 +29,7 @@ constexpr Status kEmptyInterior(StatusCode::kCorrupt, "interior page without cel
 constexpr Status kDepthMismatch(StatusCode::kCorrupt, "b-tree leaves at different depths");
 constexpr Status kNameTaken(StatusCode::kConstraint, "a schema object with that name exists");
 constexpr Status kReservedName(StatusCode::kMisuse, "table names starting with sqlite_ are reserved");
+constexpr Status kFileReadOnly(StatusCode::kUnsupported, StatusDetail::kReadOnly, "database is read-only for sqlio");
 constexpr Status kUniqueViolation(StatusCode::kConstraint, "unique constraint violated");
 constexpr Status kWrongColumnCount(StatusCode::kMisuse, "wrong number of column values");
 constexpr Status kShortRecord(StatusCode::kUnsupported,
@@ -1372,12 +1373,16 @@ Result<PageNumber> create_sequence_table(Pager& pager) {
 }
 
 Status drop_table_in_schema(Pager& pager, const std::string& name) {
-  const Status writable = table_is_writable(pager, name);
-  if (!writable.ok()) return writable;
-  const Result<TableDefinition> table = table_definition(pager, name);
-  if (!table.ok()) return table.status();
-  for (const IndexDefinition& index : table.value().indexes) {
-    const Status dropped = drop_tree(pager, index.root);
+  const Result<sqlite_format::Writability> writable = classify_file(pager);
+  if (!writable.ok()) return writable.status();
+  if (!writable.value().writable) return kFileReadOnly;
+  // Every index of the table still in the schema, by its row (a commit may
+  // have dropped some already, M6-5b: their definitions need not match).
+  const Result<std::vector<SchemaEntry>> schema = read_schema(pager);
+  if (!schema.ok()) return schema.status();
+  for (const SchemaEntry& index : schema.value()) {
+    if (index.type != "index" || !same_name(index.table_name, name)) continue;
+    const Status dropped = drop_tree(pager, static_cast<PageNumber>(index.root_page));
     if (!dropped.ok()) return dropped;
     const Result<std::optional<std::int64_t>> schema_row = schema_rowid_of(pager, index.name);
     if (!schema_row.ok()) return schema_row.status();
@@ -1393,6 +1398,48 @@ Status drop_table_in_schema(Pager& pager, const std::string& name) {
   const Result<bool> deleted = delete_row(pager, 1, row.value().rowid);
   if (!deleted.ok()) return deleted.status();
   return bump_schema_cookie(pager);
+}
+
+Result<PageNumber> add_index_to_schema(Pager& pager, const std::string& name, const std::string& table_name,
+                                       const std::string& sql) {
+  const Result<std::optional<std::int64_t>> existing = schema_rowid_of(pager, name);
+  if (!existing.ok()) return existing.status();
+  if (existing.value().has_value()) return kNameTaken;
+  const Result<PageNumber> root = create_index(pager);
+  if (!root.ok()) return root.status();
+  const Result<std::optional<std::int64_t>> last = max_rowid(pager, 1);
+  if (!last.ok()) return last.status();
+  const std::int64_t rowid = last.value().has_value() ? *last.value() + 1 : 1;
+  using sqlite_format::Value;
+  // An automatic index has no text: NULL, as SQLite stores it.
+  const std::string record = sqlite_format::encode_record(
+      {Value::of_text("index"), Value::of_text(name), Value::of_text(table_name), Value::of_integer(root.value()),
+       sql.empty() ? Value::null() : Value::of_text(sql)},
+      record_format(pager));
+  const Status inserted = insert_row(
+      pager, 1, rowid, ByteView(reinterpret_cast<const std::uint8_t*>(record.data()), record.size()));
+  if (!inserted.ok()) return inserted;
+  const Status bumped = bump_schema_cookie(pager);
+  if (!bumped.ok()) return bumped;
+  return root.value();
+}
+
+Status drop_index_in_schema(Pager& pager, const std::string& name) {
+  const Result<std::vector<SchemaEntry>> schema = read_schema(pager);
+  if (!schema.ok()) return schema.status();
+  for (const SchemaEntry& e : schema.value()) {
+    if (e.type != "index" || !same_name(e.name, name)) continue;
+    const Status dropped = drop_tree(pager, static_cast<PageNumber>(e.root_page));
+    if (!dropped.ok()) return dropped;
+    const Result<std::optional<std::int64_t>> row = schema_rowid_of(pager, e.name);
+    if (!row.ok()) return row.status();
+    if (row.value().has_value()) {
+      const Result<bool> deleted = delete_row(pager, 1, *row.value());
+      if (!deleted.ok()) return deleted.status();
+    }
+    return bump_schema_cookie(pager);
+  }
+  return Status::Ok();  // dropped with its table
 }
 
 Result<PageNumber> create_index_in_schema(Pager& pager, const std::string& name,

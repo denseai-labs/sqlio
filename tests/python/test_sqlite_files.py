@@ -56,7 +56,7 @@ def test_tables_with_indexes_read_as_sqlite3_reads_them(sqlite_file):
 
 def test_they_are_written_as_sqlite3_writes_them(sqlite_file, tmp_path):
     # The same writes on a copy through sqlite3 (M6-5a keeps the indexes in
-    # step); DROP TABLE of a table with indexes waits for M6-5b.
+    # step), then DROP TABLE of a table with indexes (M6-5b).
     import shutil
     copy = tmp_path / "theirs.db"
     shutil.copy(sqlite_file, copy)
@@ -79,9 +79,6 @@ def test_they_are_written_as_sqlite3_writes_them(sqlite_file, tmp_path):
                 got.append("ok")
             except module.IntegrityError as e:
                 got.append(e.sqlite_errorname)
-        if module is sqlio:
-            with pytest.raises(sqlio.Error, match="M6-5b"):
-                con.execute("DROP TABLE users")
         con.close()
         outcomes.append(got)
     assert outcomes[0] == outcomes[1]
@@ -93,6 +90,21 @@ def test_they_are_written_as_sqlite3_writes_them(sqlite_file, tmp_path):
         assert rows(ours, "PRAGMA integrity_check") == [("ok",)]
         for sql in READS:
             assert rows(ours, sql) == rows(theirs, sql), sql
+    finally:
+        theirs.close()
+        ours.close()
+
+    for module, path in ((sqlite3, copy), (sqlio, sqlite_file)):
+        con = module.connect(path, isolation_level=None)
+        con.execute("DROP TABLE users")  # its indexes, automatic and explicit, go with it
+        con.close()
+    theirs = sqlite3.connect(copy)
+    ours = sqlite3.connect(sqlite_file)
+    try:
+        assert rows(ours, "PRAGMA integrity_check") == [("ok",)]
+        schema = "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY name"
+        assert rows(ours, schema) == rows(theirs, schema)
+        assert not [r for r in rows(ours, schema) if r[2] == "users"]
     finally:
         theirs.close()
         ours.close()

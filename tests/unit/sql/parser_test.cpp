@@ -717,8 +717,17 @@ TEST(SqlParserTest, CreateIndexInASchema) {
   ASSERT_TRUE(plain.status.ok());
   EXPECT_FALSE(plain.statement.create_index.unique);
   EXPECT_EQ(plain.statement.create_index.where, kNoExpr);
-  // In statements, indexes come with M6.
-  EXPECT_EQ(parse_statement("CREATE INDEX i ON t(a)").status.code(), StatusCode::kUnsupported);
+  // A statement since M6-5b, with the stored text's bounds.
+  const std::string text = "CREATE UNIQUE INDEX IF NOT EXISTS main.i ON t(a) WHERE a > 0 ;";
+  const ParseResult statement = parse_statement(text);
+  ASSERT_TRUE(statement.status.ok()) << statement.status.to_string();
+  const CreateIndex& s = statement.statement.create_index;
+  EXPECT_EQ(text.substr(s.text_begin, s.text_end - s.text_begin), "i ON t(a) WHERE a > 0 ") << "through the ';'";
+  const ParseResult drop = parse_statement("DROP INDEX IF EXISTS main.i");
+  ASSERT_TRUE(drop.status.ok());
+  EXPECT_EQ(drop.statement.kind, StatementKind::kDropIndex);
+  EXPECT_TRUE(drop.statement.drop_index.if_exists);
+  EXPECT_EQ(drop.statement.drop_index.index.name, "i");
   EXPECT_EQ(parse_statement("CREATE INDEX i ON t", ParseLimits{}, ParseMode::kSchema).status.code(), StatusCode::kError);
 }
 

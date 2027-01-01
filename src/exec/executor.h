@@ -122,6 +122,14 @@ struct WriteResult {
   bool nondeterministic = false;
 };
 
+// Fills index `index_name` of table `table_name`, which the transaction
+// has just created (CREATE INDEX, M6-5b; ADR-0011 "Building an index"):
+// every row of the table as the transaction sees it (a full scan, validated
+// at commit, so a concurrent write makes the DDL conflict), each entry
+// staged; a UNIQUE index refuses a key two rows share (kUniqueConflict).
+// The caller takes the statement's writes back if it fails.
+Status build_index(const Context& context, const std::string& table_name, const std::string& index_name);
+
 // INSERT, UPDATE or DELETE, to its end. `*result` counts what it did;
 // after a failure its changes are 0 (all taken back) while last_rowid
 // still names the last row it inserted, as SQLite's last_insert_rowid does.

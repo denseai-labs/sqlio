@@ -24,11 +24,12 @@ TEST(FileCheckLiftedByTest, NamesInAReasonDoNotChangeItsTask) {
 }
 
 TEST(FileCheckLiftedByTest, EachKindOfReasonHasItsTask) {
-  EXPECT_EQ(lifted_by("a table with indexes is not dropped before M6-5b"), "M6-5b (index DDL)");
   EXPECT_EQ(lifted_by("CREATE VIRTUAL TABLE is not supported"), "not planned (virtual tables: ADR-0008)");
   EXPECT_EQ(lifted_by("virtual table vt"), "not planned (virtual tables: ADR-0008)");
   EXPECT_EQ(lifted_by("TEMP tables are not supported"), "not planned yet (ADR-0013: by census)");
   EXPECT_EQ(lifted_by("the sqlite_stat tables are not supported"), "not planned yet (ANALYZE)");
+  EXPECT_EQ(lifted_by("dropping a table of a database with sqlite_stat tables is not supported"),
+            "not planned yet (ANALYZE)");
   EXPECT_EQ(lifted_by("file format write version above 2"), "not planned yet (file format, ADR-0007)");
   EXPECT_EQ(lifted_by(""), "");
 }

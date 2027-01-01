@@ -83,6 +83,7 @@ struct TableName {
   std::string name;
   std::string alias;   // SELECT ... FROM t alias
   Span span;           // the name as written (schema included)
+  bool not_indexed = false;  // NOT INDEXED (M6-5b): sqlio reads no index before M6-5c anyway
 };
 
 struct ResultColumn {
@@ -214,7 +215,7 @@ struct Delete {
 enum class TransactionMode : std::uint8_t { kDeferred, kImmediate, kExclusive };
 
 // CREATE [UNIQUE] INDEX [IF NOT EXISTS] [schema.]name ON table (sortlist)
-// [WHERE expr]: parsed in ParseMode::kSchema only (indexes come with M6).
+// [WHERE expr] (a statement since M6-5b).
 struct CreateIndex {
   bool unique = false;
   bool if_not_exists = false;
@@ -222,6 +223,16 @@ struct CreateIndex {
   std::string table;
   std::vector<OrderingTerm> terms;
   ExprId where = kNoExpr;  // a partial index's WHERE
+  // SQLite stores "CREATE [UNIQUE] INDEX " then the text from the index
+  // name (the second part of schema.name) through the last token.
+  std::uint32_t text_begin = 0;
+  std::uint32_t text_end = 0;
+};
+
+// DROP INDEX [IF EXISTS] [schema.]name (M6-5b).
+struct DropIndex {
+  bool if_exists = false;
+  TableName index;
 };
 
 enum class StatementKind : std::uint8_t {
@@ -239,6 +250,7 @@ enum class StatementKind : std::uint8_t {
   kSavepoint,   // SAVEPOINT nm (M6-6)
   kRelease,     // RELEASE [SAVEPOINT] nm
   kRollbackTo,  // ROLLBACK [TRANSACTION [nm]] TO [SAVEPOINT] nm
+  kDropIndex,   // DROP INDEX (M6-5b)
 };
 
 // PRAGMA [schema.]name [= value | (value)] (M6-3; sqlite3Pragma): the
@@ -257,6 +269,7 @@ struct Statement {
   TransactionMode mode = TransactionMode::kDeferred;  // kBegin
   CreateTable create_table;
   CreateIndex create_index;
+  DropIndex drop_index;
   DropTable drop_table;
   Insert insert;
   Select select;

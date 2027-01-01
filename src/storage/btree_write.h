@@ -114,6 +114,18 @@ Result<bool> erase_row(Pager& pager, const TableDefinition& table, std::int64_t 
 Result<PageNumber> create_index_in_schema(Pager& pager, const std::string& name,
                                           const std::string& table, const std::string& sql);
 
+// Adds an index to the schema without entries (M6-5b: the engine writes
+// them through its index table): a new index tree and its sqlite_schema row
+// (`sql` the CREATE INDEX text, empty for an automatic index, stored as
+// NULL as SQLite stores one); the schema cookie is incremented. Returns
+// the root page. CONSTRAINT if an object of that name exists.
+Result<PageNumber> add_index_to_schema(Pager& pager, const std::string& name, const std::string& table_name,
+                                       const std::string& sql);
+
+// Drops index `name`: its tree and sqlite_schema row, the schema cookie
+// incremented; nothing if there is no such index (dropped with its table).
+Status drop_index_in_schema(Pager& pager, const std::string& name);
+
 // Adds a table to the schema: a new root page and a sqlite_schema row with
 // `sql` (the CREATE TABLE text, which the M4 parser will produce); the
 // schema cookie is incremented. Returns the root page. CONSTRAINT if an

@@ -26,15 +26,14 @@ const char* const kSchema2 = "CREATE TABLE s(id INTEGER PRIMARY KEY AUTOINCREMEN
 // The statements, by the section of the spec that names them.
 const std::vector<std::string> kOutsideTheSubset = {
     // §2.1 CREATE TABLE
-    "CREATE TABLE c1(a INTEGER PRIMARY KEY DESC)", "CREATE TABLE c2(a TEXT PRIMARY KEY)",
-    "CREATE TABLE c3(a, b, PRIMARY KEY(a, b))", "CREATE TABLE c4(a UNIQUE)",
-    // (NOT NULL, CHECK, DEFAULT and COLLATE are in since M6-4.)
+    // (NOT NULL, CHECK, DEFAULT and COLLATE are in since M6-4, UNIQUE and
+    // every PRIMARY KEY since M6-5b.)
     "CREATE TABLE c6(a CHECK (a GLOB 'x'))", "CREATE TABLE c7(a, CHECK (hex(a)))",
     "CREATE TABLE c9(a REFERENCES t(id))", "CREATE TABLE c10(a, b AS (a + 1))",
-    "CREATE TABLE c11(a, CONSTRAINT k UNIQUE (a))", "CREATE TABLE c12(a INTEGER PRIMARY KEY ON CONFLICT REPLACE)",
+    "CREATE TABLE c12(a INTEGER PRIMARY KEY ON CONFLICT REPLACE)",
     "CREATE TEMP TABLE c13(a)", "CREATE TABLE temp.c14(a)", "CREATE TABLE c15 AS SELECT 1 AS x",
     "CREATE TABLE c16(a INTEGER PRIMARY KEY) WITHOUT ROWID", "CREATE TABLE c17(a INTEGER) STRICT",
-    "CREATE TABLE c18(a INT PRIMARY KEY)", "CREATE TABLE c19(a, CHECK (a > 0) ON CONFLICT FAIL)",
+    "CREATE TABLE c19(a, CHECK (a > 0) ON CONFLICT FAIL)",
     "CREATE TABLE c20(a, FOREIGN KEY (a) REFERENCES t(id))",
     // §2.3 INSERT
     "INSERT OR REPLACE INTO t VALUES (1, 2, 3)", "INSERT OR IGNORE INTO t VALUES (1, 2, 3)",
@@ -50,13 +49,13 @@ const std::vector<std::string> kOutsideTheSubset = {
     "SELECT 1 INTERSECT SELECT 2", "SELECT * FROM t LEFT JOIN t AS u ON t.id = u.id", "SELECT DISTINCT a FROM t", "SELECT ALL a FROM t GROUP BY a",
     "SELECT a FROM t GROUP BY a HAVING a > 1", "SELECT count(*) FROM t", "SELECT max(a) FROM t",
     "SELECT row_number() OVER () FROM t", "WITH x AS (SELECT 1) SELECT * FROM x", "VALUES (1)",
-    "SELECT * FROM t NOT INDEXED", "SELECT * FROM json_each('[]')", "SELECT rowid FROM sqlite_schema",
+    "SELECT * FROM json_each('[]')", "SELECT rowid FROM sqlite_schema",
     "SELECT 'a' GLOB 'a'",
     // §2.5 UPDATE, DELETE
     "UPDATE t SET a = 1 FROM t AS u", "UPDATE OR IGNORE t SET a = 1", "UPDATE t SET a = 1 RETURNING id",
     "UPDATE t SET (a, b) = (1, 2)", "DELETE FROM t RETURNING id",
     // §2.9 (PRAGMA user_version: not one of M6-3's, §2.8)
-    "CREATE INDEX i ON t(a)", "DROP INDEX IF EXISTS i", "CREATE VIEW v AS SELECT 1", "DROP VIEW IF EXISTS v",
+    "CREATE INDEX i ON t(a) WHERE a > 0", "CREATE INDEX i ON t(a + 1)", "CREATE VIEW v AS SELECT 1", "DROP VIEW IF EXISTS v",
     "CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT 1; END", "DROP TRIGGER IF EXISTS tr",
     "ALTER TABLE t ADD COLUMN c", "ALTER TABLE t RENAME TO u", "PRAGMA user_version", "ATTACH ':memory:' AS x",
     "DETACH x", "VACUUM", "ANALYZE", "REINDEX", "EXPLAIN SELECT 1", "EXPLAIN QUERY PLAN SELECT 1",

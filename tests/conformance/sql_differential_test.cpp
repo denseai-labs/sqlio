@@ -27,7 +27,7 @@ namespace {
 using Verdict = SqlDifferential::Verdict;
 
 // SqlGeneratorTest.WorkloadsAreTheSameOnEveryPlatform's digest.
-constexpr std::uint64_t kWorkloadDigest = 12566836781016635989ULL;
+constexpr std::uint64_t kWorkloadDigest = 13711993262530051063ULL;
 
 std::uint64_t env_number(const char* name, std::uint64_t fallback) {
   std::string text;

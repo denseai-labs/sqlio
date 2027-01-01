@@ -1137,11 +1137,7 @@ class Parser {
         } else if (at(Tk::kTable)) {
           create_table();
         } else if (at(Tk::kIndex) || at(Tk::kUnique)) {
-          if (mode_ == ParseMode::kSchema) {
-            create_index();
-          } else {
-            unsupported("CREATE INDEX is not supported");
-          }
+          create_index();
         } else if (at(Tk::kView)) {
           unsupported("CREATE VIEW is not supported");
         } else if (at(Tk::kTrigger)) {
@@ -1156,8 +1152,10 @@ class Parser {
         advance();
         if (at(Tk::kTable)) {
           drop_table();
-        } else if (at(Tk::kIndex) || at(Tk::kView) || at(Tk::kTrigger)) {
-          unsupported("DROP INDEX, VIEW and TRIGGER are not supported");
+        } else if (at(Tk::kIndex)) {
+          drop_index();
+        } else if (at(Tk::kView) || at(Tk::kTrigger)) {
+          unsupported("DROP VIEW and TRIGGER are not supported");
         } else {
           syntax_error();
         }
@@ -1277,10 +1275,12 @@ class Parser {
       ci.if_not_exists = true;
     }
     const std::uint32_t start = tok_.offset;
+    ci.text_begin = tok_.offset;
     std::string first;
     if (!name(&first)) return;
     if (accept(Tk::kDot)) {
       ci.index.schema = std::move(first);
+      ci.text_begin = tok_.offset;
       if (!name(&ci.index.name)) return;
     } else {
       ci.index.name = std::move(first);
@@ -1288,6 +1288,19 @@ class Parser {
     ci.index.span = span_from(start);
     if (!expect(Tk::kOn) || !name(&ci.table) || !expect(Tk::kLp) || !sort_list(&ci.terms) || !expect(Tk::kRp)) return;
     if (accept(Tk::kWhere)) ci.where = expr(0);
+    // Through the statement's last token: up to its ';' (spaces before it
+    // kept, as sqlite3CreateIndex cuts only the ';'), else the last one.
+    ci.text_end = !failed_ && !tok_.end && tok_.type == Tk::kSemi ? tok_.offset : prev_end_;
+  }
+
+  void drop_index() {
+    advance();  // INDEX
+    st_->kind = StatementKind::kDropIndex;
+    if (accept(Tk::kIf)) {
+      if (!expect(Tk::kExists)) return;
+      st_->drop_index.if_exists = true;
+    }
+    table_name(&st_->drop_index.index);
   }
 
   void create_table() {
@@ -1749,6 +1762,20 @@ class Parser {
   }
 
   // xfullname: [schema.]name, then refusing AS alias.
+  // indexed_opt: NOT INDEXED, or INDEXED BY nm (UNSUPPORTED until the
+  // planner reads indexes, M6-5c).
+  bool indexed_opt(TableName* out) {
+    if (at(Tk::kIndexed)) {
+      unsupported("INDEXED BY is not supported");
+      return false;
+    }
+    if (!at(Tk::kNot)) return true;
+    advance();
+    if (!expect(Tk::kIndexed)) return false;
+    out->not_indexed = true;
+    return true;
+  }
+
   bool target_table(TableName* out) {
     if (!table_name(out)) return false;
     if (at(Tk::kAs)) {
@@ -1853,10 +1880,7 @@ class Parser {
         unsupported("joins are not supported");
         return false;
       }
-      if (at(Tk::kIndexed) || at(Tk::kNot)) {
-        unsupported("INDEXED BY and NOT INDEXED are not supported");
-        return false;
-      }
+      if (!indexed_opt(&sel->from)) return false;
       if (at(Tk::kLp)) {
         unsupported("table-valued functions are not supported");
         return false;
@@ -1976,11 +2000,7 @@ class Parser {
       unsupported("conflict clauses are not supported");
       return;
     }
-    if (!target_table(&up.table)) return;
-    if (at(Tk::kIndexed) || at(Tk::kNot)) {
-      unsupported("INDEXED BY and NOT INDEXED are not supported");
-      return;
-    }
+    if (!target_table(&up.table) || !indexed_opt(&up.table)) return;
     if (!expect(Tk::kSet)) return;
     do {
       if (at(Tk::kLp)) {
@@ -2011,11 +2031,7 @@ class Parser {
   void del() {
     advance();  // DELETE
     st_->kind = StatementKind::kDelete;
-    if (!expect(Tk::kFrom) || !target_table(&st_->del.table)) return;
-    if (at(Tk::kIndexed) || at(Tk::kNot)) {
-      unsupported("INDEXED BY and NOT INDEXED are not supported");
-      return;
-    }
+    if (!expect(Tk::kFrom) || !target_table(&st_->del.table) || !indexed_opt(&st_->del.table)) return;
     if (accept(Tk::kWhere)) {
       st_->del.where = expr(0);
       if (failed_) return;
