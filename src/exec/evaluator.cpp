@@ -81,7 +81,7 @@ Value current_time_value(sql::Function which, std::int64_t unix_ms) {
   const std::int64_t month = mp < 10 ? mp + 3 : mp - 9;
   const std::int64_t year = yoe + era * 400 + (month <= 2 ? 1 : 0);
   const std::int64_t seconds = in_day / 1000;
-  char text[32];
+  char text[96];  // room for any 64-bit field, as GCC's -Wformat-truncation counts
   if (which == sql::Function::kCurrentDate) {
     std::snprintf(text, sizeof text, "%04lld-%02lld-%02lld", static_cast<long long>(year), static_cast<long long>(month),
                   static_cast<long long>(day));

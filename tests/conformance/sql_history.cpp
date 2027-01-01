@@ -348,8 +348,13 @@ HistoryReport run_history(const HistoryOptions& options) {
       SqlOutcome theirs = oracle.run(run.plan->statements[i]);
       if (!run.plan->explicit_txn) theirs.autocommit = true;  // ran inside the replay's BEGIN
       // A transaction that did not commit read at its snapshot until a
-      // statement failed in a way only the newest state explains.
-      if (!run.committed && judged_on_newest_state(run.outcomes[i]) && theirs.code != run.outcomes[i].code) break;
+      // statement failed in a way only the newest state explains: another
+      // result, or another constraint (a rowid taken by a concurrent commit
+      // before the row SQLite's replay stops at for NOT NULL or CHECK).
+      if (!run.committed && judged_on_newest_state(run.outcomes[i]) &&
+          (theirs.code != run.outcomes[i].code || theirs.extended != run.outcomes[i].extended)) {
+        break;
+      }
       compare(run, i, theirs);
     }
     (void)oracle.run("ROLLBACK");
