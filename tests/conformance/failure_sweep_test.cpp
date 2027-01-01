@@ -352,6 +352,52 @@ TEST(FailureSweepTest, FirstLookupKeepsAllUniqueIndexesAfterOutOfMemory) {
   EXPECT_EQ(OracleDb(path).integrity_check(), "ok");
 }
 
+// M6-5b: index DDL in a transaction that wrote the table, out of memory
+// at every allocation of the statement: it is taken back whole or done
+// whole (a table never without its automatic index, a dropped table's
+// writes never lost with its catalog entry back), so the commit that
+// follows leaves a file SQLite accepts, with each index beside its table.
+TEST(FailureSweepTest, IndexDdlIsAllOrNothingOutOfMemory) {
+  if (kIteratorDebugging) GTEST_SKIP() << "MSVC iterator debugging allocates in noexcept constructors";
+  const char* const statements[] = {"CREATE TABLE u(a UNIQUE, b, PRIMARY KEY (b, a))",
+                                    "CREATE UNIQUE INDEX w_u ON w(v)", "DROP TABLE w"};
+  for (const char* statement : statements) {
+    SCOPED_TRACE(statement);
+    for (std::uint64_t n = 1;; ++n) {
+      SCOPED_TRACE(n);
+      TempDir dir;
+      const std::string path = dir.file("ddl.db");
+      OracleDb(path).exec("CREATE TABLE w(id INTEGER PRIMARY KEY, v TEXT); CREATE INDEX w_i ON w(v);"
+                          "INSERT INTO w VALUES (1, 'a'), (2, 'b')");
+      sqlio_db* db = nullptr;
+      ASSERT_EQ(sqlio_open_v2(path.c_str(), &db, SQLIO_OPEN_READWRITE, nullptr), SQLIO_OK);
+      ASSERT_EQ(capi_run(db, "BEGIN"), SQLIO_DONE);
+      ASSERT_EQ(capi_run(db, "INSERT INTO w VALUES (3, 'c')"), SQLIO_DONE);
+      sqlio_stmt* s = nullptr;
+      ASSERT_EQ(sqlio_prepare_v2(db, statement, -1, &s, nullptr), SQLIO_OK);
+      int rc;
+      bool reached;
+      {
+        AllocationFailure failure(n);
+        rc = sqlio_step(s);
+        reached = failure.reached();
+      }
+      sqlio_finalize(s);
+      EXPECT_TRUE(rc == SQLIO_DONE || (reached && rc == SQLIO_NOMEM)) << rc;
+      if (sqlio_get_autocommit(db) == 0) {
+        EXPECT_EQ(capi_run(db, "COMMIT"), SQLIO_DONE);
+      }
+      sqlio_close(db);
+      OracleDb theirs(path);
+      EXPECT_EQ(theirs.integrity_check(), "ok");
+      const auto tables = theirs.query("SELECT count(*) FROM sqlite_master WHERE name = 'w'");
+      const auto indexes = theirs.query("SELECT count(*) FROM sqlite_master WHERE name = 'w_i'");
+      EXPECT_EQ(tables, indexes) << "an index goes with its table";
+      if (!reached) break;
+    }
+  }
+}
+
 // M6-6, FR-TX-10: an outer SAVEPOINT starts a transaction only on success.
 // Failure inside one leaves its older mark usable.
 TEST(FailureSweepTest, FailedSavepointPreservesTransactionState) {

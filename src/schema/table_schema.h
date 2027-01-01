@@ -95,6 +95,10 @@ struct TableSchema {
   // expression or has NULLS FIRST/LAST, which SQLite refuses:
   // automatic_indexes is then partial.
   bool keys_resolved = true;
+  // Why the first key that is not resolved is refused: true for a name of
+  // no column ("no such column"), false for an expression or NULLS
+  // ("expressions prohibited in PRIMARY KEY and UNIQUE constraints").
+  bool keys_unknown_column = false;
   // The foreign keys in the order written (a column's with it, table
   // constraints after the columns). SQLite keeps them in a list it
   // prepends to, so PRAGMA foreign_key_list numbers them from the last.

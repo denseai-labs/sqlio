@@ -8,6 +8,7 @@
 
 #include "sqlio/sqlio.h"
 
+#include "core/test_points.h"
 #include "support/sqlite_oracle.h"
 
 #include <sqlite3.h>
@@ -294,6 +295,101 @@ TEST(IndexedTableWriteTest, AUniquenessRaceIsLostAtCommitAndAFreedKeyIsNot) {
   sqlio_close(third);
   OracleDb theirs(path);
   EXPECT_EQ(theirs.integrity_check(), "ok");
+}
+
+// M6-5b: a transaction whose snapshot still lists an index that a later
+// commit dropped (its object released, its pages freed) never opens it
+// again at its old root: its write is SNAPSHOT_TOO_OLD (SQLITE_ABORT), and
+// the file stays intact.
+TEST(IndexedTableWriteTest, AnIndexDroppedByALaterCommitIsNotReopened) {
+  TempDir dir;
+  const std::string path = dir.file("dropped.db");
+  sqlio_db* old = nullptr;
+  sqlio_db* dropper = nullptr;
+  ASSERT_EQ(sqlio_open_v2(path.c_str(), &old, SQLIO_OPEN_READWRITE | SQLIO_OPEN_CREATE, nullptr), SQLIO_OK);
+  ASSERT_EQ(sqlio_open_v2(path.c_str(), &dropper, SQLIO_OPEN_READWRITE, nullptr), SQLIO_OK);
+  ASSERT_EQ(run(old, "CREATE TABLE w(a INTEGER PRIMARY KEY, b); CREATE INDEX w_b ON w(b); INSERT INTO w VALUES (1, 1)"),
+            SQLIO_OK);
+  sqlio_close(old);  // the index object is opened again from the file below
+  ASSERT_EQ(sqlio_open_v2(path.c_str(), &old, SQLIO_OPEN_READWRITE, nullptr), SQLIO_OK);
+  ASSERT_EQ(run(old, "BEGIN; SELECT a FROM w"), SQLIO_OK);  // its snapshot lists w_b; the index is not opened
+  ASSERT_EQ(run(dropper, "DROP INDEX w_b"), SQLIO_OK);
+  ASSERT_EQ(run(dropper, "CREATE TABLE filler(x); INSERT INTO filler VALUES (x'0102')"), SQLIO_OK);  // reuses pages
+  std::string message;
+  EXPECT_EQ(run(old, "INSERT INTO w VALUES (2, 2)", &message), SQLIO_ABORT) << message;
+  EXPECT_EQ(message, "the index was dropped by a later commit");
+  ASSERT_EQ(run(old, "ROLLBACK"), SQLIO_OK);
+  sqlio_close(old);
+  sqlio_close(dropper);
+  OracleDb theirs(path);
+  EXPECT_EQ(theirs.integrity_check(), "ok");
+}
+
+// M6-5b, ADR-0011 ("Index DDL"): CREATE INDEX and DROP INDEX write the
+// table's catalog entry, and CREATE INDEX reads every row, so each
+// conflicts with a concurrent writer of the table: a writer that read the
+// old list of indexes, and an index built from rows another commit changed,
+// never both commit. The file stays one SQLite accepts.
+TEST(IndexedTableWriteTest, IndexDdlConflictsWithConcurrentWriters) {
+  TempDir dir;
+  const std::string path = dir.file("ddl_race.db");
+  sqlio_db* a = nullptr;
+  sqlio_db* b = nullptr;
+  ASSERT_EQ(sqlio_open_v2(path.c_str(), &a, SQLIO_OPEN_READWRITE | SQLIO_OPEN_CREATE, nullptr), SQLIO_OK);
+  ASSERT_EQ(sqlio_open_v2(path.c_str(), &b, SQLIO_OPEN_READWRITE, nullptr), SQLIO_OK);
+  ASSERT_EQ(run(a, "CREATE TABLE w(id INTEGER PRIMARY KEY, v); INSERT INTO w VALUES (1, 'x'), (2, 'y')"), SQLIO_OK);
+
+  // A writer that predates a new UNIQUE index: the index wins, the writer
+  // (whose row would repeat a key) conflicts, and the index holds every row.
+  ASSERT_EQ(run(a, "BEGIN; INSERT INTO w VALUES (3, 'x')"), SQLIO_OK);
+  ASSERT_EQ(run(b, "CREATE UNIQUE INDEX w_v ON w(v)"), SQLIO_OK);
+  EXPECT_EQ(run(a, "COMMIT"), SQLIO_BUSY_SNAPSHOT);
+  EXPECT_EQ(run(a, "INSERT INTO w VALUES (3, 'x')"), SQLIO_CONSTRAINT_UNIQUE);
+
+  // An index built from rows a concurrent commit then changed conflicts.
+  ASSERT_EQ(run(a, "BEGIN; CREATE INDEX w_id ON w(id, v)"), SQLIO_OK);
+  ASSERT_EQ(run(b, "INSERT INTO w VALUES (4, 'z')"), SQLIO_OK);
+  EXPECT_EQ(run(a, "COMMIT"), SQLIO_BUSY_SNAPSHOT);
+  EXPECT_EQ(query(a, "SELECT name FROM sqlite_master WHERE name = 'w_id'"), Rows{});
+
+  // DROP INDEX against a writer that still writes the index: its writes
+  // would go to freed pages, so its commit is SNAPSHOT_TOO_OLD, as for a
+  // dropped table (owner decision, spec §9).
+  ASSERT_EQ(run(a, "BEGIN; INSERT INTO w VALUES (5, 'q')"), SQLIO_OK);
+  ASSERT_EQ(run(b, "DROP INDEX w_v"), SQLIO_OK);
+  std::string message;
+  EXPECT_EQ(run(a, "COMMIT", &message), SQLIO_ABORT);
+  EXPECT_EQ(message, "the table was dropped by a later commit");
+  ASSERT_EQ(run(a, "INSERT INTO w VALUES (5, 'x')"), SQLIO_OK) << "no UNIQUE index now";
+  sqlio_close(a);
+  sqlio_close(b);
+  OracleDb theirs(path);
+  EXPECT_EQ(theirs.integrity_check(), "ok");
+}
+
+// M6-5b: an interrupted CREATE INDEX (its build reads the table) rolls the
+// whole explicit transaction back, as sqlite3VdbeHalt does for a statement
+// that writes, and leaves no index.
+TEST(IndexedTableWriteTest, AnInterruptedIndexBuildRollsTheTransactionBack) {
+  if (!sqlio::test_points::enabled()) GTEST_SKIP() << "test points are compiled out";
+  TempDir dir;
+  const std::string path = dir.file("interrupt.db");
+  sqlio_db* db = nullptr;
+  ASSERT_EQ(sqlio_open_v2(path.c_str(), &db, SQLIO_OPEN_READWRITE | SQLIO_OPEN_CREATE, nullptr), SQLIO_OK);
+  std::string rows = "CREATE TABLE big(a INTEGER PRIMARY KEY, b); CREATE TABLE other(x);";
+  for (int i = 1; i <= 200; ++i) rows += "INSERT INTO big VALUES (" + std::to_string(i) + ", " + std::to_string(i) + ");";
+  ASSERT_EQ(run(db, rows), SQLIO_OK);
+  sqlio_close(db);  // the rows are read from the file's b-tree below
+  ASSERT_EQ(sqlio_open_v2(path.c_str(), &db, SQLIO_OPEN_READWRITE, nullptr), SQLIO_OK);
+  ASSERT_EQ(run(db, "BEGIN; INSERT INTO other VALUES (1)"), SQLIO_OK);
+  {
+    sqlio::test_points::ScopedHandler interrupt("storage.durable_table.scan.row", [&] { sqlio_interrupt(db); });
+    EXPECT_EQ(run(db, "CREATE INDEX big_b ON big(b)"), SQLIO_INTERRUPT);
+  }
+  EXPECT_EQ(sqlio_get_autocommit(db), 1) << "the transaction is rolled back";
+  EXPECT_EQ(query(db, "SELECT x FROM other"), Rows{});
+  EXPECT_EQ(query(db, "SELECT name FROM sqlite_master WHERE type = 'index'"), Rows{});
+  sqlio_close(db);
 }
 
 // M6-5a, FR-TX-04: neither serial order allows both first INSERTs to

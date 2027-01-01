@@ -135,6 +135,9 @@ class Transaction {
   // written, or a unique key inserted, that another transaction committed
   // since fails it, as the statement that wrote it would have.
   void discard_writes(VersionedTable& table);
+  // The same for several tables at once, all or nothing (std::bad_alloc
+  // leaves every table's writes as they were).
+  void discard_writes(const std::vector<VersionedTable*>& tables);
   // A statement's own changes (docs/sql/spec.md §2.6, roadmap M4-7): from
   // begin_statement() the transaction remembers what each write replaced,
   // so rollback_statement() takes back exactly the writes since then and
@@ -282,13 +285,15 @@ class Transaction {
     KeyRange range;
   };
   std::vector<UniqueRead> unique_reads_;
+  using WriteSets = std::map<VersionedTable*, StagedWrites, TableOrder>;
+  WriteSets writes_;
   // discard_writes' tables and what they held, oldest first: validated at
-  // commit, never applied.
-  std::vector<std::pair<VersionedTable*, StagedWrites>> discarded_;
+  // commit, never applied. Nodes taken out of writes_, which moves them
+  // without allocating (a map's move may allocate, MSVC's does).
+  std::vector<WriteSets::node_type> discarded_;
   // The writes a commit validates for `table`: its own, or what
   // discard_writes took from it.
   const StagedWrites* validated_writes(const VersionedTable* table) const;
-  std::map<VersionedTable*, StagedWrites, TableOrder> writes_;
   // Keys written by insert() (and not deleted since), per table.
   std::map<VersionedTable*, std::set<std::string, std::less<>>, TableOrder> inserts_;
   void note_inserted_rowid(VersionedTable& table, std::int64_t rowid);

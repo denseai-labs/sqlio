@@ -295,6 +295,7 @@ Result<TableSchema> table_schema(std::string_view sql) {
       const int column = t.is_name ? table.find_column(t.name) : -1;
       if (column < 0 || t.explicit_nulls) {
         resolved = false;  // SQLite refuses it ("expressions prohibited", "no such column", NULLS)
+        if (table.keys_resolved) table.keys_unknown_column = t.is_name && column < 0 && !t.explicit_nulls;
         break;
       }
       KeyPart part;

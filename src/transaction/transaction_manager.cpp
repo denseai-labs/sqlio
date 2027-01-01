@@ -251,7 +251,7 @@ const StagedWrites* Transaction::own_writes(const VersionedTable* table) const {
 const StagedWrites* Transaction::validated_writes(const VersionedTable* table) const {
   if (const StagedWrites* own = own_writes(table)) return own;
   for (auto it = discarded_.rbegin(); it != discarded_.rend(); ++it) {
-    if (it->first == table) return &it->second;
+    if (it->key() == table) return &it->mapped();
   }
   return nullptr;
 }
@@ -271,27 +271,35 @@ void Transaction::hold(const VersionedTable& table) {
   use_table(table);
 }
 
-void Transaction::discard_writes(VersionedTable& table) {
-  // Room first, so that nothing after the journal's entry allocates: the
-  // journal's entry and discarded_'s stay paired (ROLLBACK TO pops both).
-  const bool written = writes_.find(&table) != writes_.end();
-  if (written) discarded_.reserve(discarded_.size() + 1);
-  if (!savepoints_.empty()) {  // a savepoint may bring the table's writes back
-    Journaled dropped{Undo{&table, std::string(), false, std::nullopt, false}, true, nullptr, nullptr};
-    const auto writes = writes_.find(&table);
-    if (writes != writes_.end()) dropped.table_writes = std::make_unique<StagedWrites>(writes->second);
-    const auto inserts = inserts_.find(&table);
+void Transaction::discard_writes(VersionedTable& table) { discard_writes(std::vector<VersionedTable*>{&table}); }
+
+void Transaction::discard_writes(const std::vector<VersionedTable*>& tables) {
+  // Strong guarantee: everything that allocates first (the journal's
+  // entries, the room in journal_ and discarded_), then changes that do
+  // not throw. The journal's entries and discarded_'s stay paired: ROLLBACK
+  // TO pops one of discarded_ for each journal entry with table_writes.
+  std::vector<Journaled> dropped;
+  std::size_t written = 0;
+  for (VersionedTable* table : tables) {
+    const auto writes = writes_.find(table);
+    if (writes != writes_.end()) ++written;
+    if (savepoints_.empty()) continue;  // no savepoint can bring the writes back
+    Journaled entry{Undo{table, std::string(), false, std::nullopt, false}, true, nullptr, nullptr};
+    if (writes != writes_.end()) entry.table_writes = std::make_unique<StagedWrites>(writes->second);
+    const auto inserts = inserts_.find(table);
     if (inserts != inserts_.end()) {
-      dropped.table_inserts = std::make_unique<std::set<std::string, std::less<>>>(inserts->second);
+      entry.table_inserts = std::make_unique<std::set<std::string, std::less<>>>(inserts->second);
     }
-    journal_.push_back(std::move(dropped));
+    dropped.push_back(std::move(entry));
   }
-  if (!written) return;
-  // ROLLBACK TO takes this entry back with the journal's (which has its
-  // table_writes exactly when there is one). No allocation: reserved.
-  const auto writes = writes_.find(&table);
-  discarded_.emplace_back(&table, std::move(writes->second));
-  writes_.erase(writes);
+  journal_.reserve(journal_.size() + dropped.size());
+  discarded_.reserve(discarded_.size() + written);
+  for (Journaled& entry : dropped) journal_.push_back(std::move(entry));
+  for (VersionedTable* table : tables) {
+    const auto writes = writes_.find(table);
+    if (writes == writes_.end()) continue;
+    discarded_.push_back(writes_.extract(writes));  // reserved: no allocation
+  }
 }
 
 void Transaction::begin_statement() {
@@ -381,7 +389,7 @@ void Transaction::rollback_to(std::size_t savepoint) {
       if (last.dropped) {
         if (last.table_writes) {
           writes_[last.undo.table] = *last.table_writes;
-          SQLIO_CHECK(!discarded_.empty() && discarded_.back().first == last.undo.table,
+          SQLIO_CHECK(!discarded_.empty() && discarded_.back().key() == last.undo.table,
                       "a dropped table's writes out of step with the journal");
           discarded_.pop_back();
         }
@@ -1008,8 +1016,8 @@ Status TransactionManager::validate_and_install(Transaction& txn, Timestamp snap
   }
   // ...and none DROP TABLE discarded (a conflict: the table is gone).
   for (const auto& table_writes : txn.discarded_) {
-    for (const auto& write : table_writes.second) {
-      const VersionInfo newest = table_writes.first->newest_accepted(write.first);
+    for (const auto& write : table_writes.mapped()) {
+      const VersionInfo newest = table_writes.key()->newest_accepted(write.first);
       if (!newest.error.ok()) return newest.error;
       if (newest.cts > snapshot) other_failure = true;
     }

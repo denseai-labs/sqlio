@@ -58,8 +58,8 @@ bool ddl(sql::StatementKind kind) {
          kind == sql::StatementKind::kCreateIndex || kind == sql::StatementKind::kDropIndex;
 }
 
-// A schema name other than main, as prepare_drop refuses one.
-Status main_schema_only(const std::string& schema);
+// DROP INDEX's schema name, as sqlite3DropIndex looks the index up.
+Status drop_index_schema(const sql::DropIndex& drop, bool* nothing_to_do);
 
 constexpr Status kTooManyAssignments(StatusCode::kError, "too many columns in set list");
 
@@ -98,10 +98,16 @@ Status check_create_limits(Database& db, Transaction& txn, const sql::CreateTabl
   return exec::kValueTooBig;
 }
 
-Status main_schema_only(const std::string& schema) {
-  if (!schema.empty() && !schemadef::same_name(schema, "main")) {
-    return schemadef::same_name(schema, "temp") ? kTempSchema : kUnknownDatabase;
-  }
+// DROP INDEX's schema as sqlite3DropIndex finds the index: in a schema that
+// is not attached there is none ("no such index", or nothing to do with IF
+// EXISTS); the temp schema is not supported.
+Status drop_index_schema(const sql::DropIndex& drop, bool* nothing_to_do) {
+  *nothing_to_do = false;
+  const std::string& schema = drop.index.schema;
+  if (schema.empty() || schemadef::same_name(schema, "main")) return Status::Ok();
+  if (schemadef::same_name(schema, "temp")) return kTempSchema;
+  if (!drop.if_exists) return Status(StatusCode::kError, "no such index");
+  *nothing_to_do = true;
   return Status::Ok();
 }
 
@@ -188,8 +194,11 @@ Result<std::unique_ptr<Statement>> Session::prepare(std::string_view sql, std::s
     } else if (st.kind == sql::StatementKind::kCreateIndex) {
       checked = db_.check_create_index(*txn, st.create_index, statement->text_);
     } else if (st.kind == sql::StatementKind::kDropIndex) {
-      checked = main_schema_only(st.drop_index.index.schema);
-      if (checked.ok()) checked = db_.check_drop_index(*txn, st.drop_index.index.name, st.drop_index.if_exists);
+      bool nothing_to_do = false;
+      checked = drop_index_schema(st.drop_index, &nothing_to_do);
+      if (checked.ok() && !nothing_to_do) {
+        checked = db_.check_drop_index(*txn, st.drop_index.index.name, st.drop_index.if_exists);
+      }
     } else {
       checked = statement->bind_in(*txn);
     }
@@ -697,7 +706,7 @@ Result<bool> Statement::start() {
     if (!status.ok()) {
       // An interrupted write rolls the transaction back (sqlite3VdbeHalt).
       if (status.code() == StatusCode::kInterrupted) db.manager().metrics().add(Counter::kInterrupts);
-      if (status.code() == StatusCode::kInterrupted && writes(st.kind)) session_.rollback();
+      if (status.code() == StatusCode::kInterrupted && (writes(st.kind) || ddl(st.kind))) session_.rollback();
       if (status.code() == StatusCode::kBusyTimeout) db.manager().metrics().add(Counter::kBusyTimeouts);
       return status;
     }
@@ -722,10 +731,28 @@ Status Statement::run_in(Transaction& txn, exec::WriteResult* result) {
     if (catalog.ok() && txn.wrote(catalog.value()->table())) session_.schema_changed_ = true;
     return done;
   };
+  // DDL as one statement, taken back whole if it fails or throws (the
+  // catalog's entries and the objects staged with them, M6-5b).
+  const auto as_statement = [&](const auto& run) -> Status {
+    txn.begin_statement();
+    Status status = Status::Ok();
+    try {
+      status = run();
+    } catch (...) {
+      txn.rollback_statement();
+      throw;
+    }
+    if (!status.ok()) {
+      txn.rollback_statement();
+      return status;
+    }
+    txn.end_statement();
+    return note_schema_change(status);
+  };
   if (st.kind == sql::StatementKind::kCreateTable) {
     const Status fits = check_create_limits(db, txn, st.create_table, text_, session_.options_);
     if (!fits.ok()) return fits;
-    return note_schema_change(db.create_table(txn, st.create_table, text_));
+    return as_statement([&] { return db.create_table(txn, st.create_table, text_); });
   }
   // Foreign keys are not enforced until M6-11: while foreign_keys is on
   // (as the statement was prepared, SQLite's rule), a table a foreign key
@@ -742,21 +769,20 @@ Status Statement::run_in(Transaction& txn, exec::WriteResult* result) {
     }
   }
   if (st.kind == sql::StatementKind::kDropTable) {
-    return note_schema_change(db.drop_table(txn, st.drop_table.table.name, st.drop_table.if_exists));
+    return as_statement([&] { return db.drop_table(txn, st.drop_table.table.name, st.drop_table.if_exists); });
   }
   if (st.kind == sql::StatementKind::kDropIndex) {
-    const Status schema = main_schema_only(st.drop_index.index.schema);
-    if (!schema.ok()) return schema;
-    return note_schema_change(db.drop_index(txn, st.drop_index.index.name, st.drop_index.if_exists));
+    bool nothing_to_do = false;
+    const Status schema = drop_index_schema(st.drop_index, &nothing_to_do);
+    if (!schema.ok() || nothing_to_do) return schema;
+    return as_statement([&] { return db.drop_index(txn, st.drop_index.index.name, st.drop_index.if_exists); });
   }
   if (st.kind == sql::StatementKind::kCreateIndex) {
     // Its catalog entries, then its entries from the table's rows (a UNIQUE
-    // index with two rows of one key fails): one statement, taken back whole.
-    txn.begin_statement();
-    bool created = false;
-    Status status = Status::Ok();
-    try {
-      status = db.create_index(txn, st.create_index, text_, &created);
+    // index with two rows of one key fails).
+    return as_statement([&] {
+      bool created = false;
+      Status status = db.create_index(txn, st.create_index, text_, &created);
       if (status.ok() && created) {
         exec::Context c;
         c.db = &db;
@@ -766,16 +792,8 @@ Status Statement::run_in(Transaction& txn, exec::WriteResult* result) {
         c.max_result_buffer = session_.options_.max_result_buffer;
         status = exec::build_index(c, st.create_index.table, st.create_index.index.name);
       }
-    } catch (...) {
-      txn.rollback_statement();
-      throw;
-    }
-    if (!status.ok()) {
-      txn.rollback_statement();
       return status;
-    }
-    txn.end_statement();
-    return note_schema_change(status);
+    });
   }
   const Status bound = bind_in(txn);
   if (!bound.ok()) return bound;

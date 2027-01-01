@@ -38,6 +38,17 @@ void fails(SqlDifferential& d, const std::string& statement, int extended) {
 
 const char* const kSchemaRows = "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY name";
 
+TEST(IndexDdlDifferentialTest, KeysAreCheckedBeforeTheChecksAsInSqlite) {
+  SqlDifferential d;
+  fails(d, "CREATE TABLE k1(a, CHECK (nosuch > 0), UNIQUE(a COLLATE nosuch))", 257);  // MISSING_COLLSEQ first
+  fails(d, "CREATE TABLE k2(a, CHECK (nosuch > 0), UNIQUE(b))", 1);
+  const SqlDifferential::Result r = d.run("CREATE TABLE k3(a, UNIQUE(b))");
+  EXPECT_EQ(r.verdict, Verdict::kBothFailed) << r.detail;
+  EXPECT_NE(r.sqlio.message.find("no such column"), std::string::npos) << r.sqlio.message;
+  EXPECT_NE(r.sqlite.message.find("no such column"), std::string::npos) << r.sqlite.message;
+  same(d, kSchemaRows);
+}
+
 TEST(IndexDdlDifferentialTest, UniqueAndPrimaryKeysOfNewTables) {
   SqlDifferential d;
   same(d,
@@ -84,14 +95,15 @@ TEST(IndexDdlDifferentialTest, CreateAndDropIndex) {
                           "CREATE INDEX i ON t(nosuch)", "CREATE INDEX sqlite_i ON t(a)",
                           "CREATE INDEX i ON sqlite_master(name)", "CREATE INDEX i ON t(a COLLATE nosuch)",
                           "CREATE INDEX i ON t(a NULLS FIRST)", "CREATE INDEX nosuch.i ON t(a)",
-                          "DROP INDEX nosuch", "DROP INDEX sqlite_autoindex_x_1", "DROP INDEX t"}) {
+                          "DROP INDEX nosuch", "DROP INDEX sqlite_autoindex_x_1", "DROP INDEX t",
+                          "DROP INDEX nosuch.t_a"}) {
     const SqlDifferential::Result r = d.run(bad);
     EXPECT_EQ(r.verdict, Verdict::kBothFailed) << bad << ": " << r.detail << " / " << r.sqlio.message;
   }
   fails(d, "INSERT INTO t VALUES (5, 9, 'z', 1.5)", kUnique);  // t_c
   same(d,
        "INSERT INTO t VALUES (5, 9, 'z', 9.5); UPDATE t SET c = c + 10 WHERE c IS NOT NULL;"
-       "DROP INDEX t_bc; DROP INDEX IF EXISTS t_bc; DROP INDEX \"t quoted\";"
+       "DROP INDEX t_bc; DROP INDEX IF EXISTS t_bc; DROP INDEX IF EXISTS nosuch.t_a; DROP INDEX \"t quoted\";"
        "INSERT INTO t VALUES (6, 1, 'x', NULL);");
   same(d, kSchemaRows);
   same(d, "PRAGMA index_list(t); PRAGMA index_info(t_a); SELECT * FROM t ORDER BY id;");

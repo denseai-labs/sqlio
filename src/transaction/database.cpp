@@ -22,9 +22,11 @@ namespace {
 constexpr Status kClosed(StatusCode::kMisuse, "the database is closed");
 constexpr Status kNoSuchTable(StatusCode::kNotFound, "no such table");
 constexpr Status kDroppedTable(StatusCode::kSnapshotTooOld, "the table was dropped by a later commit");
+constexpr Status kDroppedIndex(StatusCode::kSnapshotTooOld, "the index was dropped by a later commit");
 constexpr Status kIndexNotInCatalog(StatusCode::kCorrupt, "an index of the table is not in the catalog");
 constexpr Status kUnmatchedIndexes(StatusCode::kUnsupported, "an index of the table is not supported");
 constexpr Status kKeyExpression(StatusCode::kError, "expressions prohibited in PRIMARY KEY and UNIQUE constraints");
+constexpr Status kKeyColumn(StatusCode::kError, "no such column");
 constexpr Status kPartialIndex(StatusCode::kUnsupported, "partial indexes are not supported");
 constexpr const char* kSequenceSql = "CREATE TABLE sqlite_sequence(name,seq)";  // SQLite's exact text
 constexpr Status kReadOnly(StatusCode::kUnsupported, StatusDetail::kReadOnly, "the database is read-only");
@@ -200,14 +202,23 @@ Result<std::shared_ptr<VersionedTable>> Database::index_object(const catalog::Ca
   std::shared_ptr<VersionedTable> result;
   const Status status = manager_->run_exclusive([&]() -> Status {
     if (closed_) return kClosed;
-    std::lock_guard<std::mutex> guard(tables_mutex_);
-    const auto it = tables_.find(entry.object_id);
-    if (it != tables_.end()) {
-      result = it->second;
-      return Status::Ok();
+    {
+      std::lock_guard<std::mutex> guard(tables_mutex_);
+      const auto it = tables_.find(entry.object_id);
+      if (it != tables_.end()) {
+        result = it->second;
+        return Status::Ok();
+      }
     }
-    result = std::shared_ptr<VersionedTable>(open_index_table(*storage_.pager, definition, writable, schema_format_));
-    tables_.emplace(entry.object_id, result);
+    // As object_table: if the file's newest index of that name is another
+    // one, the snapshot's index was dropped and its pages freed (maybe
+    // reused), so its old root must not be read.
+    const Result<std::optional<catalog::CatalogEntry>> newest = committed_entry(entry.name);
+    if (!newest.ok()) return newest.status();
+    if (!newest.value() || newest.value()->object_id != entry.object_id) return kDroppedIndex;
+    std::shared_ptr<VersionedTable> opened(open_index_table(*storage_.pager, definition, writable, schema_format_));
+    std::lock_guard<std::mutex> guard(tables_mutex_);
+    result = tables_.emplace(entry.object_id, std::move(opened)).first->second;
     return Status::Ok();
   });
   if (!status.ok()) return status;
@@ -512,23 +523,27 @@ Status Database::create_table_impl(Transaction& txn, const sql::CreateTable& cre
     }
     if (bad_default) return sql::kDefaultNotConstant;
   }
+  // The keys of a PRIMARY KEY that is not the rowid and of each UNIQUE, as
+  // sqlite3CreateIndex checks them while the table is parsed, so before a
+  // CHECK (sqlite3EndTable): an unknown column or an expression, then a
+  // collation there is none of.
+  if (!schema.value()->keys_resolved) {
+    return schema.value()->keys_unknown_column ? kKeyColumn : kKeyExpression;
+  }
+  for (const schemadef::IndexKey& key : schema.value()->automatic_indexes) {
+    for (const schemadef::KeyPart& part : key.parts) {
+      if (!sql::is_builtin_collation(part.collation)) {
+        return Status(StatusCode::kError, StatusDetail::kMissingCollation, "no such collation sequence");
+      }
+    }
+  }
   if (constraints.value() != nullptr && !constraints.value()->checks_status.ok()) {
     return constraints.value()->checks_status;
   }
-  // The automatic indexes of a PRIMARY KEY that is not the rowid and of
-  // each UNIQUE (M6-5b), named and numbered as sqlite3CreateIndex makes
-  // them: sqlite_autoindex_<table>_<n>.
-  // sqlite3CreateIndex refuses an expression in a PRIMARY KEY or UNIQUE.
-  if (!schema.value()->keys_resolved) return kKeyExpression;
+  // Their automatic indexes (M6-5b), named and numbered as
+  // sqlite3CreateIndex makes them: sqlite_autoindex_<table>_<n>.
   std::vector<IndexDefinition> automatic;
   if (!schema.value()->automatic_indexes.empty()) {
-    for (const schemadef::IndexKey& key : schema.value()->automatic_indexes) {
-      for (const schemadef::KeyPart& part : key.parts) {
-        if (!sql::is_builtin_collation(part.collation)) {
-          return Status(StatusCode::kError, StatusDetail::kMissingCollation, "no such collation sequence");
-        }
-      }
-    }
     Result<TableDefinition> table = definition_of(*schema.value(), schema_format_ >= 4);
     if (!table.ok()) return table.status();
     table.value().name = name;
@@ -649,14 +664,19 @@ Status Database::drop_table_impl(Transaction& txn, const std::string& name, bool
   if (!apply) return Status::Ok();
   txn.erase(catalog_->table(), catalog::catalog_key("table", name));
   for (const catalog::CatalogEntry& index : indexes) txn.erase(catalog_->table(), catalog::catalog_key("index", index.name));
-  // The transaction's writes to the table and its indexes would go to freed pages.
+  // The transaction's writes to the table and its indexes would go to
+  // freed pages: forgotten last, all at once (the statement takes the
+  // catalog's changes back if this throws).
+  std::vector<VersionedTable*> written;
+  written.reserve(indexes.size() + 1);
   std::lock_guard<std::mutex> guard(tables_mutex_);
   const auto it = tables_.find(entry.object_id);
-  if (it != tables_.end()) txn.discard_writes(*it->second);
+  if (it != tables_.end()) written.push_back(it->second.get());
   for (const catalog::CatalogEntry& index : indexes) {
     const auto index_table = tables_.find(index.object_id);
-    if (index_table != tables_.end()) txn.discard_writes(*index_table->second);
+    if (index_table != tables_.end()) written.push_back(index_table->second.get());
   }
+  txn.discard_writes(written);  // last: a statement rollback after it would not bring the writes back
   return Status::Ok();
 }
 
@@ -789,6 +809,7 @@ Status Database::drop_index_impl(Transaction& txn, const std::string& name, bool
   txn.erase(catalog_->table(), catalog::catalog_key("index", entry.name));
   std::lock_guard<std::mutex> guard(tables_mutex_);
   const auto it = tables_.find(entry.object_id);
+  // Last: a statement rollback after it would not bring the writes back.
   if (it != tables_.end()) txn.discard_writes(*it->second);
   return Status::Ok();
 }
