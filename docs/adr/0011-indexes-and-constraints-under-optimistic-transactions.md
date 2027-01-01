@@ -38,7 +38,7 @@ Option A.
 
 - A UNIQUE index (and a PRIMARY KEY that is not the rowid) follows ADR-0001's insert rule for every key it gets, over the key without the rowid (the *unique key*):
   - **At the statement:** the unique key is checked against the snapshot plus own writes *and* against the newest accepted entries. If a live entry with that unique key and another rowid exists in either, the statement fails with `CONSTRAINT` (`SQLITE_CONSTRAINT_UNIQUE` or `_PRIMARYKEY`), as in SQLite, and the live entry it failed on (its key and CTS) is recorded as a read, validated in step 1, so a transaction that acts on the key's existence (Django's `get_or_create`, `INSERT OR IGNORE`, upsert) conflicts if a concurrent commit removes it. Otherwise the unique key is recorded as an absent range: every entry with that unique key, whatever its rowid, except the rowids of the transaction's own writes.
-  - **At commit:** the absent ranges are validated in step 3, as ADR-0001's absent-key check for inserts: an entry with that unique key that another transaction committed since the snapshot and that is live fails the commit with `CONSTRAINT`; a tombstone counts as absent; anything else changed in the range is `CONFLICT` (step 4's rule). A unique key whose insert a `ROLLBACK TO` or a failed statement took back is no longer checked as an insert: its range stays in the read set, as the other reads recorded since (like those before it), and a live entry committed there since fails the commit with `CONFLICT`, never `CONSTRAINT` (the statement that saw the range free could have failed on it in commit order). An insert the transaction deleted again, or whose table it dropped, stays checked as an insert: its success was observed.
+  - **At commit**, step 3 validates the absence observed by a successful insert (FR-TX-04). A tombstone counts as absent. If another transaction committed a live entry since the snapshot, the final write set determines the outcome under step 4. A writer that still holds the unique key at any rowid loses an insert race (`CONSTRAINT`). An UPDATE, DELETE or rollback can remove the insert while leaving the read of the key's absence. If the writer has given up the key, a new live entry there invalidates that read (`CONFLICT`). Undo that merely exposes a row unchanged since the snapshot causes no conflict. DROP TABLE of a table the transaction wrote (M6-5b) keeps these reads, and its writes are still validated though never applied: a dropped table holds no key, so a new live entry there is `CONFLICT`.
 - A key with a NULL in any column is not checked: SQLite allows any number of them.
 - A lost race therefore surfaces as `IntegrityError` at commit, as ADR-0001 already does for rowids and the compatibility matrix documents; SQLite, with one writer, would have failed the second statement instead. A key taken and freed again by others before the commit (another transaction inserts it and a third deletes it, both committed) leaves only a tombstone, so the commit succeeds: serializable, as the key is free at the commit point.
 
@@ -58,7 +58,7 @@ Option A.
 
 ### Savepoints
 
-Index entries are part of the write set, so `ROLLBACK TO` (M6-6) takes them back with the rows; the reads recorded since a savepoint, like those before it, stay in the read set after `ROLLBACK TO`, which is stricter than needed and never wrong (a failure of such a read is `CONFLICT`, see Uniqueness), and the uniqueness checks at commit come from the final write set.
+Index entries are part of the write set, so `ROLLBACK TO` (M6-6) takes them back with the rows; the reads recorded since a savepoint, like those before it, stay in the read set after `ROLLBACK TO`, which is stricter than needed and never wrong (a failure of such a read is `CONFLICT`, see Uniqueness); every unique range an insert read is checked at commit, taken back or not, and only the classification (`CONSTRAINT` for a key still held, `CONFLICT` otherwise) comes from the final write set.
 
 ## Consequences
 
@@ -82,7 +82,8 @@ Index entries are part of the write set, so `ROLLBACK TO` (M6-6) takes them back
   - a cursor open on an index range at commit, with a value-only update of an unread row committed meanwhile: the commit conflicts;
   - a child inserted while its parent is deleted concurrently: one of them fails;
   - a deferred foreign key satisfied before commit; one violated at commit with the parent committed by another transaction after the snapshot (`CONFLICT`, then the retry commits); one violated for good (`SQLITE_CONSTRAINT_FOREIGNKEY`, the transaction still active);
-  - a unique insert taken back by `ROLLBACK TO`, with the same key committed by another transaction: the commit does not fail with `CONSTRAINT`.
+  - a writer takes back a unique insert with `ROLLBACK TO` and writes elsewhere. Another transaction commits the same unique key. The writer gets `CONFLICT` at commit, even for the same rowid.
+  - two writers insert distinct unique keys and then exchange them by UPDATE. In either commit order only the first can commit ([regression report](../audits/2027-01-01-e15ebb4.ru.md)).
 - The history checker extended with indexes and constraints: replayed in commit order against the reference model, every read and constraint outcome equal.
 - Savepoints: entries rolled back with their rows.
 

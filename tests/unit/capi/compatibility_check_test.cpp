@@ -2,13 +2,9 @@
 // sqlio_compatibility, `python -m sqlio --check`): on files SQLite wrote
 // with each kind of content sqlio does not handle, the report matches what
 // opening and writing do. For every table it lists, "unreadable" holds
-// exactly when a SELECT of it is refused (unless the reason is rows a
-// SELECT cannot read), and "writable" exactly when an INSERT into it works
-// with foreign_keys on (tried inside a transaction that is rolled back):
-// "limited" and "read-only" tables refuse it. A "limited" table still takes
-// an INSERT naming every column with foreign_keys off, a "read-only" one
-// does not. The file's row says whether statements may write the file at
-// all.
+// exactly when a SELECT of it is refused. Check the reported limits on
+// INSERT, UPDATE and DELETE inside transactions that are rolled back.
+// The file's row says whether statements may write the file at all.
 
 #include "sqlio/sqlio.h"
 
@@ -75,6 +71,13 @@ std::string insert_of_every_column(sqlio_db* db, const std::string& table) {
 // NULL or CHECK the values break), not by sqlio.
 bool wrote(int rc) { return rc == SQLIO_DONE || rc == SQLIO_CONSTRAINT; }
 
+// The binder's `unwritable` in a reason: INSERT and UPDATE refused, DELETE
+// not (the engine's two messages, as transaction/bind_table.cpp words them).
+bool refuses_insert_and_update(const std::string& reason) {
+  return reason.find("writing a table with ON CONFLICT clauses") != std::string::npos ||
+         reason.find("a CHECK of the table is not supported") != std::string::npos;
+}
+
 struct Case {
   const char* name;
   const char* schema;                           // run by SQLite
@@ -95,11 +98,15 @@ const Case kCases[] = {
     {"constraints",  // written since M6-4
      "CREATE TABLE t(a, b NOT NULL DEFAULT 0); CREATE TABLE c(a CHECK (a > 0), CONSTRAINT k CHECK (a < 9))", true,
      {{"t", "writable"}, {"c", "writable"}}, {{"t", ""}, {"c", ""}}},
-    {"ON CONFLICT", "CREATE TABLE t(a NOT NULL ON CONFLICT IGNORE)", true, {{"t", "read-only"}},
-     {{"t", "M6-10 (ON CONFLICT)"}}},
+    {"ON CONFLICT", "CREATE TABLE t(a NOT NULL ON CONFLICT IGNORE); INSERT INTO t VALUES (1)",
+     true, {{"t", "limited"}}, {{"t", "M6-10 (ON CONFLICT)"}}},
+    // The table's own limit stays in its row in a file read-only for sqlio.
+    {"ON CONFLICT in a file with a view",
+     "CREATE TABLE t(a NOT NULL ON CONFLICT IGNORE); INSERT INTO t VALUES (1); CREATE VIEW v AS SELECT a FROM t",
+     false, {{"t", "read-only"}, {"v", "unreadable"}}, {{"t", "the file's row says what; M6-10 (ON CONFLICT)"}}},
     {"a CHECK outside the subset",
-     "CREATE TABLE g(a CHECK (a GLOB 'x*'), b DEFAULT 3); CREATE TABLE plain(a)", true,
-     {{"g", "read-only"}, {"plain", "writable"}}, {{"g", "M6.5-6 (built-in functions)"}}},
+     "CREATE TABLE g(a CHECK (a GLOB 'x*'), b DEFAULT 3); INSERT INTO g VALUES ('x', 3); CREATE TABLE plain(a)", true,
+     {{"g", "limited"}, {"plain", "writable"}}, {{"g", "M6.5-6 (built-in functions)"}}},
     {"a DEFAULT", "CREATE TABLE t(a INTEGER PRIMARY KEY, b DEFAULT 7); CREATE TABLE plain(a)", true,
      {{"t", "writable"}, {"plain", "writable"}}, {{"t", ""}}},
     {"a rowid with a DEFAULT",
@@ -120,7 +127,7 @@ const Case kCases[] = {
     {"a column ALTER TABLE added with a DEFAULT, in a table whose CHECK is outside the subset",
      "CREATE TABLE t(a INTEGER PRIMARY KEY CHECK (a GLOB '1')); INSERT INTO t VALUES (1);"
      "ALTER TABLE t ADD COLUMN b DEFAULT 5",
-     true, {{"t", "read-only"}}, {{"t", "M6.5-6 (built-in functions)"}}},
+     true, {{"t", "limited"}}, {{"t", "M6.5-6 (built-in functions)"}}},
     {"foreign keys",
      "CREATE TABLE p(id INTEGER PRIMARY KEY); CREATE TABLE c(id INTEGER PRIMARY KEY, p REFERENCES p(id));"
      "CREATE TABLE other(a)",
@@ -223,10 +230,10 @@ TEST(CompatibilityCheckTest, TheReportMatchesWhatStatementsDo) {
       EXPECT_EQ(selected, r.access != "unreadable") << r.reason;
       ASSERT_EQ(run(db, "BEGIN"), SQLIO_DONE);
       const int inserted = run(db, "INSERT INTO " + quoted(r.name) + " DEFAULT VALUES");
-      // A limit that refuses an INSERT (foreign keys, a DEFAULT); not one
-      // that refuses only DROP TABLE.
+      // M6-6b, FR-SQL-05: distinguish limits on INSERT from DROP TABLE alone.
       const bool insert_limited = r.reason.find("foreign key") != std::string::npos ||
-                                  r.reason.find("whose DEFAULT") != std::string::npos;
+                                  r.reason.find("whose DEFAULT") != std::string::npos ||
+                                  refuses_insert_and_update(r.reason);
       EXPECT_EQ(wrote(inserted), r.access == "writable" || (r.access == "limited" && !insert_limited))
           << r.reason << " (" << inserted << ")";
       ASSERT_EQ(run(db, "ROLLBACK"), SQLIO_DONE);
@@ -252,8 +259,17 @@ TEST(CompatibilityCheckTest, TheReportMatchesWhatStatementsDo) {
       const std::string insert = insert_of_every_column(db, r.name);
       ASSERT_EQ(run(db, "BEGIN"), SQLIO_DONE);
       const int inserted = run(db, insert);
-      EXPECT_EQ(wrote(inserted), r.access == "writable" || r.access == "limited")
+      const bool restricted = r.access == "limited" && refuses_insert_and_update(r.reason);
+      EXPECT_EQ(wrote(inserted), r.access == "writable" || (r.access == "limited" && !restricted))
           << insert << ": " << r.reason << " (" << inserted << ")";
+      if (restricted) {
+        // Each constraint fixture has a column a and one row.
+        EXPECT_EQ(run(db, "UPDATE " + quoted(r.name) + " SET a=a"), SQLIO_ERROR);
+        EXPECT_EQ(run(db, "DELETE FROM " + quoted(r.name)), SQLIO_DONE);
+        EXPECT_EQ(sqlio_changes64(db), 1);
+      } else if (r.access == "read-only") {
+        EXPECT_FALSE(wrote(run(db, "DELETE FROM " + quoted(r.name))));
+      }
       ASSERT_EQ(run(db, "ROLLBACK"), SQLIO_DONE);
     }
     sqlio_close(db);

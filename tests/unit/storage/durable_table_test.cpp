@@ -540,6 +540,65 @@ TEST(DurableTableTest, WhatCannotBeWrittenIsRefused) {
   EXPECT_EQ(manager.commit(*w).code(), StatusCode::kUnsupported);
 }
 
+// A read-only transaction that observed newer state validates even the
+// unique ranges its taken-back inserts read (ADR-0011). Once its snapshot
+// expired, a durable table's base cannot tell whether such a range changed
+// (a chain may have been collected), so the commit is SNAPSHOT_TOO_OLD
+// before the range is looked at (the audit of e15ebb4).
+TEST(DurableTableTest, AnExpiredSnapshotRefusesTheUniqueRangesItTookBack) {
+  Fixture f;
+  const KeyRange range = KeyRange::between(key(400), key(410));
+  auto txn = f.manager.begin();
+  txn->begin_statement();
+  ASSERT_TRUE(txn->insert_unique(*f.t, range, key(400), record("taken back")).ok());
+  txn->rollback_statement();
+  auto writer = f.manager.begin();
+  writer->put(*f.t, key(405), record("theirs"));
+  f.commit(*writer);
+  // Learns of it: a read of shared state beyond its snapshot.
+  EXPECT_EQ(txn->insert_unique(*f.t, range, key(401), record("x")).code(), StatusCode::kConstraint);
+  for (int i = 0; i < 3; ++i) {
+    auto other = f.manager.begin();
+    other->put(*f.t, key(1), record("v" + std::to_string(i)));
+    f.commit(*other);
+  }
+  GcLimits limits;
+  limits.max_snapshot_lag = 1;
+  ASSERT_EQ(f.manager.collect_garbage({f.t.get()}, limits).registrations_expired, 1u);
+  ASSERT_TRUE(txn->expired());
+  EXPECT_EQ(f.manager.commit(*txn).code(), StatusCode::kSnapshotTooOld);
+}
+
+// The same, where only the early return sees it: the observed read stays
+// current (its chain kept above a reader's horizon) while the taken-back
+// range's new entry lost its chain (folded into the base, read back with
+// no timestamp, as if older than the snapshot). Without the check the
+// commit would succeed, serialized after the insert that filled the range.
+TEST(DurableTableTest, AnExpiredSnapshotRefusesACollectedEntryInARangeItTookBack) {
+  Fixture f;
+  const KeyRange taken_back = KeyRange::between(key(400), key(410));
+  const KeyRange observed = KeyRange::between(key(500), key(510));
+  auto txn = f.manager.begin();
+  txn->begin_statement();
+  ASSERT_TRUE(txn->insert_unique(*f.t, taken_back, key(400), record("taken back")).ok());
+  txn->rollback_statement();
+  auto w1 = f.manager.begin();
+  w1->put(*f.t, key(405), record("fills the range"));
+  f.commit(*w1);
+  auto reader = f.manager.begin();  // holds the horizon between the two commits
+  auto w2 = f.manager.begin();
+  w2->put(*f.t, key(505), record("observed"));
+  f.commit(*w2);
+  EXPECT_EQ(txn->insert_unique(*f.t, observed, key(501), record("x")).code(), StatusCode::kConstraint);
+  GcLimits limits;
+  limits.max_snapshot_lag = 1;
+  ASSERT_EQ(f.manager.collect_garbage({f.t.get()}, limits).registrations_expired, 1u);
+  ASSERT_TRUE(txn->expired());
+  ASSERT_FALSE(reader->expired());
+  EXPECT_EQ(f.manager.commit(*txn).code(), StatusCode::kSnapshotTooOld);
+  f.manager.rollback(*reader);
+}
+
 // --- Failures across tables and commits (found by review) ----------------------------
 
 // A base that runs out of memory while it is written.

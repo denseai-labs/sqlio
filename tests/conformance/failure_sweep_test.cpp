@@ -319,6 +319,75 @@ int capi_run(sqlio_db* db, const char* sql) {
   return rc;
 }
 
+// M6-5a, FR-FMT-02: a failed first lookup must not cache a table
+// without its indexes. Retry on the same connection after every failure.
+TEST(FailureSweepTest, FirstLookupKeepsAllUniqueIndexesAfterOutOfMemory) {
+  if (kIteratorDebugging) GTEST_SKIP() << "MSVC iterator debugging allocates in noexcept constructors";
+  TempDir dir;
+  const std::string path = dir.file("indexes.db");
+  OracleDb(path).exec("CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT UNIQUE, b TEXT UNIQUE);"
+                      "INSERT INTO t VALUES(1, 'A', 'B')");
+  for (std::uint64_t n = 1;; ++n) {
+    SCOPED_TRACE(n);
+    sqlio_db* db = nullptr;
+    ASSERT_EQ(sqlio_open_v2(path.c_str(), &db, SQLIO_OPEN_READWRITE, nullptr), SQLIO_OK);
+    sqlio_stmt* s = nullptr;
+    int rc;
+    bool reached;
+    {
+      AllocationFailure failure(n);
+      rc = sqlio_prepare_v2(db, "SELECT * FROM t", -1, &s, nullptr);
+      reached = failure.reached();
+    }
+    sqlio_finalize(s);
+    EXPECT_TRUE(rc == SQLIO_OK || (reached && rc == SQLIO_NOMEM)) << rc;
+    ASSERT_EQ(capi_run(db, "BEGIN"), SQLIO_DONE);
+    EXPECT_EQ(capi_run(db, "INSERT INTO t VALUES(2, 'A', 'x')"), SQLIO_CONSTRAINT);
+    EXPECT_EQ(capi_run(db, "INSERT INTO t VALUES(3, 'y', 'B')"), SQLIO_CONSTRAINT);
+    EXPECT_EQ(capi_run(db, "INSERT INTO t VALUES(4, 'y', 'x')"), SQLIO_DONE);
+    EXPECT_EQ(capi_run(db, "ROLLBACK"), SQLIO_DONE);
+    sqlio_close(db);
+    if (!reached) break;
+  }
+  EXPECT_EQ(OracleDb(path).integrity_check(), "ok");
+}
+
+// M6-6, FR-TX-10: an outer SAVEPOINT starts a transaction only on success.
+// Failure inside one leaves its older mark usable.
+TEST(FailureSweepTest, FailedSavepointPreservesTransactionState) {
+  if (kIteratorDebugging) GTEST_SKIP() << "MSVC iterator debugging allocates in noexcept constructors";
+  for (bool nested : {false, true}) {
+    SCOPED_TRACE(nested);
+    for (std::uint64_t n = 1;; ++n) {
+      SCOPED_TRACE(n);
+      sqlio_db* db = nullptr;
+      ASSERT_EQ(sqlio_open_v2(":memory:", &db, SQLIO_OPEN_READWRITE | SQLIO_OPEN_CREATE, nullptr), SQLIO_OK);
+      if (nested) {
+        ASSERT_EQ(capi_run(db, "SAVEPOINT outer_mark"), SQLIO_DONE);
+      }
+      sqlio_stmt* s = nullptr;
+      ASSERT_EQ(sqlio_prepare_v2(db, "SAVEPOINT a_long_name_for_the_new_mark", -1, &s, nullptr), SQLIO_OK);
+      int rc;
+      bool reached;
+      {
+        AllocationFailure failure(n);
+        rc = sqlio_step(s);
+        reached = failure.reached();
+      }
+      sqlio_finalize(s);
+      EXPECT_TRUE(rc == SQLIO_DONE || (reached && rc == SQLIO_NOMEM)) << rc;
+      EXPECT_EQ(sqlio_get_autocommit(db), !nested && rc != SQLIO_DONE);
+      EXPECT_EQ(capi_run(db, "RELEASE a_long_name_for_the_new_mark"), rc == SQLIO_DONE ? SQLIO_DONE : SQLIO_ERROR);
+      if (nested) {
+        EXPECT_EQ(capi_run(db, "RELEASE outer_mark"), SQLIO_DONE);
+      }
+      EXPECT_EQ(sqlio_get_autocommit(db), 1);
+      sqlio_close(db);
+      if (!reached) break;
+    }
+  }
+}
+
 // A named shared in-memory database (M6-2c): out of memory at any
 // allocation of a second connection's open leaves no extra user behind, so
 // the database still goes with its last connection (the name is longer

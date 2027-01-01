@@ -193,7 +193,8 @@ def test_check_reports_each_table_and_exits_with_3_when_something_is_refused(tmp
     assert "  table plain: writable" in lines
     assert "  table indexed: writable" in lines  # M6-5b drops it with its index
     assert "  table constrained: writable" in lines  # M6-4
-    assert any(line.startswith("  table refused_one: read-only:") and "M6.5-6" in line for line in lines)
+    assert any(line.startswith("  table refused_one: limited:") and "a CHECK of the table is not supported" in line
+               and "M6.5-6" in line for line in lines)
     assert path.read_bytes() == before  # nothing written
 
 

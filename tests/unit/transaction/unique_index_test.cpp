@@ -4,9 +4,7 @@
 // in the transaction's view or in the newest accepted state, and checks the
 // range again at commit, where a live entry another transaction committed
 // meanwhile is a lost insert race (CONSTRAINT), a tombstone is absent, and
-// an insert taken back (statement rollback, ROLLBACK TO) is checked as a
-// read (CONFLICT), while one deleted again or dropped with its table is
-// still an insert.
+// an insert taken back leaves a read of the key's absence (FR-TX-04).
 
 #include "transaction/transaction_manager.h"
 
@@ -85,8 +83,7 @@ TEST(UniqueIndexTest, AnEntryInTheSnapshotDeletedSinceStillFailsTheStatement) {
       << "still in its view";
 }
 
-// In commit order the insert would have failed: its success was observed.
-TEST(UniqueIndexTest, AnInsertDeletedAgainIsStillChecked) {
+TEST(UniqueIndexTest, ADeletedInsertStillReadTheKeysAbsence) {
   TransactionManager manager;
   VersionedTable index;
   VersionedTable other;
@@ -95,13 +92,12 @@ TEST(UniqueIndexTest, AnInsertDeletedAgainIsStillChecked) {
   txn->erase(index, key("a", 2));
   txn->put(other, "x", "y");
   commit_insert(manager, index, "a", 1);
-  const Status lost = manager.commit(*txn);
-  EXPECT_EQ(lost.code(), StatusCode::kConstraint) << lost.to_string();
+  EXPECT_EQ(manager.commit(*txn).code(), StatusCode::kConflict);
 }
 
 // DROP TABLE of a table the transaction wrote (discard_writes): its writes
-// are not applied but still validated, the unique inserts as inserts and
-// the other writes as conflicts.
+// are not applied but still validated: the unique ranges its inserts
+// read, and the other writes, as conflicts.
 TEST(UniqueIndexTest, WritesToADroppedTableAreStillValidated) {
   TransactionManager manager;
   VersionedTable index;
@@ -112,8 +108,7 @@ TEST(UniqueIndexTest, WritesToADroppedTableAreStillValidated) {
   txn->discard_writes(index);
   txn->put(other, "x", "y");
   commit_insert(manager, index, "a", 1);
-  const Status lost = manager.commit(*txn);
-  EXPECT_EQ(lost.code(), StatusCode::kConstraint) << lost.to_string();
+  EXPECT_EQ(manager.commit(*txn).code(), StatusCode::kConflict) << "a dropped table holds no key";
 
   auto writer = manager.begin();
   writer->put(rows, "k", "mine");
@@ -228,43 +223,65 @@ TEST(UniqueIndexTest, AKeyTakenAndFreedBeforeTheCommitIsFree) {
   EXPECT_TRUE(manager.commit(*txn).ok()) << "a tombstone counts as absent";
 }
 
-// The statement saw the range free (and failed later, or was taken back):
-// in commit order it could have failed on that key instead.
-TEST(UniqueIndexTest, AnInsertTakenBackIsARead) {
+TEST(UniqueIndexTest, AWithdrawnInsertRetainsItsReadButCannotLoseAnInsertRace) {
+  for (bool statement : {false, true}) {
+    for (int rowid : {1, 2}) {  // another entry, or the exact key we withdrew
+      TransactionManager manager;
+      VersionedTable index;
+      VersionedTable other;
+      auto txn = manager.begin();
+      const std::size_t mark = txn->savepoint();
+      if (statement) txn->begin_statement();
+      ASSERT_TRUE(txn->insert_unique(index, unique_range("a"), key("a", 2), "e").ok());
+      if (statement) {
+        txn->rollback_statement();
+      } else {
+        txn->rollback_to(mark);
+      }
+      txn->put(other, "x", "y");
+      commit_insert(manager, index, "a", rowid);
+      EXPECT_EQ(manager.commit(*txn).code(), StatusCode::kConflict);
+    }
+  }
+}
+
+TEST(UniqueIndexTest, ReusingTheUniqueKeyAtAnotherRowidStillLosesAnInsertRace) {
+  TransactionManager manager;
+  VersionedTable index;
+  auto txn = manager.begin();
+  ASSERT_TRUE(txn->insert_unique(index, unique_range("a"), key("a", 2), "e").ok());
+  txn->erase(index, key("a", 2));
+  ASSERT_TRUE(txn->insert_unique(index, unique_range("a"), key("a", 3), "e").ok());
+  commit_insert(manager, index, "a", 1);
+  EXPECT_EQ(manager.commit(*txn).code(), StatusCode::kConstraint);
+}
+
+TEST(UniqueIndexTest, AWithdrawnKeyTakenAndFreedAgainIsStillAbsent) {
   TransactionManager manager;
   VersionedTable index;
   VersionedTable other;
-  auto statement = [&](const std::string& u) {
-    auto txn = manager.begin();
-    txn->begin_statement();
-    EXPECT_TRUE(txn->insert_unique(index, unique_range(u), key(u, 2), "e").ok());
-    txn->rollback_statement();
-    txn->put(other, u, "y");
-    return txn;
-  };
-  auto savepoint = [&](const std::string& u) {
-    auto txn = manager.begin();
-    const std::size_t mark = txn->savepoint();
-    EXPECT_TRUE(txn->insert_unique(index, unique_range(u), key(u, 2), "e").ok());
-    txn->rollback_to(mark);
-    txn->put(other, u, "y");
-    return txn;
-  };
-  auto raced_statement = statement("a");
-  auto raced_savepoint = savepoint("b");
-  auto same_key = statement("c");
-  auto unraced = savepoint("d");
-  auto freed = statement("e");
+  auto txn = manager.begin();
+  const std::size_t mark = txn->savepoint();
+  ASSERT_TRUE(txn->insert_unique(index, unique_range("a"), key("a", 2), "e").ok());
+  txn->rollback_to(mark);
+  txn->put(other, "x", "y");
   commit_insert(manager, index, "a", 1);
-  commit_insert(manager, index, "b", 1);
-  commit_insert(manager, index, "c", 2);  // the very key it had inserted
-  commit_insert(manager, index, "e", 1);
-  commit_erase(manager, index, "e", 1);
-  EXPECT_EQ(manager.commit(*raced_statement).code(), StatusCode::kConflict);
-  EXPECT_EQ(manager.commit(*raced_savepoint).code(), StatusCode::kConflict);
-  EXPECT_EQ(manager.commit(*same_key).code(), StatusCode::kConflict);
-  EXPECT_TRUE(manager.commit(*unraced).ok());
-  EXPECT_TRUE(manager.commit(*freed).ok()) << "a tombstone counts as absent";
+  commit_erase(manager, index, "a", 1);
+  EXPECT_TRUE(manager.commit(*txn).ok());
+}
+
+TEST(UniqueIndexTest, RollingBackToAnUnchangedCommittedKeyDoesNotConflict) {
+  TransactionManager manager;
+  VersionedTable index;
+  VersionedTable other;
+  commit_insert(manager, index, "a", 1);
+  auto txn = manager.begin();
+  const std::size_t mark = txn->savepoint();
+  txn->erase(index, key("a", 1));
+  ASSERT_TRUE(txn->insert_unique(index, unique_range("a"), key("a", 2), "e").ok());
+  txn->rollback_to(mark);
+  txn->put(other, "x", "y");
+  EXPECT_TRUE(manager.commit(*txn).ok());
 }
 
 TEST(UniqueIndexTest, ReinsertingACommittedEntryAfterDeletingItIsAReplacement) {

@@ -285,12 +285,16 @@ Status Session::savepoint_statement(const sql::Statement& st) {
       schema_changed_ = false;
       txn_ = db_.manager().begin();
     }
-    const std::size_t number = txn_->savepoint();
+    const std::size_t previous = txn_->savepoints();
     try {
+      const std::size_t number = txn_->savepoint();
       savepoints_.push_back(Savepoint{st.savepoint, number, opens});
     } catch (...) {
-      txn_->release(number);
-      if (opens) rollback();
+      if (opens) {
+        rollback();
+      } else {
+        txn_->release(previous);  // a no-op if creating the mark itself failed
+      }
       throw;
     }
     return Status::Ok();
