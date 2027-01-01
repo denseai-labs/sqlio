@@ -126,6 +126,16 @@ void write_file(const std::string& path) {
       "ALTER TABLE old ADD COLUMN m19 TEXT DEFAULT 0x0000000000000000001;"
       "ALTER TABLE old ADD COLUMN m20 INTEGER DEFAULT (CAST('3.0e+5' AS INTEGER));"
       "ALTER TABLE old ADD COLUMN m21 DEFAULT (CAST(2.0 AS TEXT));"
+      // CAST shapes where the operand's own affinity and the target's differ.
+      "ALTER TABLE old ADD COLUMN m22 DEFAULT (CAST(99999999999999999999 AS TEXT));"
+      "ALTER TABLE old ADD COLUMN m23 DEFAULT (CAST('12abc' AS INTEGER));"
+      "ALTER TABLE old ADD COLUMN m24 TEXT DEFAULT (CAST('  9 ' AS REAL));"
+      "ALTER TABLE old ADD COLUMN m25 DEFAULT (CAST(x'3132' AS INTEGER));"
+      "ALTER TABLE old ADD COLUMN m26 DEFAULT (CAST(1e20 AS INTEGER));"
+      "ALTER TABLE old ADD COLUMN m27 DEFAULT (CAST('0x10' AS NUMERIC));"
+      "ALTER TABLE old ADD COLUMN m28 DEFAULT (CAST(-0.0 AS TEXT));"
+      "ALTER TABLE old ADD COLUMN m29 TEXT DEFAULT (CAST('1e5' AS NUMERIC));"
+      "ALTER TABLE old ADD COLUMN m30 REAL DEFAULT (CAST('7' AS TEXT));"
       "CREATE TABLE lg(id INTEGER PRIMARY KEY, msg, created TEXT DEFAULT (datetime('now')));"
       "INSERT INTO lg(id, msg) VALUES (1, 'a');"
       "CREATE TABLE kd(id INTEGER PRIMARY KEY DEFAULT (hex(1)), v);"
@@ -146,7 +156,8 @@ const char* const kOldRows =
     " quote(k7), quote(k8), typeof(k8), quote(k9), quote(k10), quote(k11), quote(m1), quote(m2), quote(m3),"
     " quote(m4), quote(m5), quote(m6), quote(m7), quote(m8), quote(m10), quote(m11), quote(m12),"
     " quote(m13), quote(m14), quote(m15), quote(m16), typeof(m17), 5/m17, typeof(m18), 5/m18, quote(m19),"
-    " quote(m20), quote(m21) FROM old ORDER BY id";
+    " quote(m20), quote(m21), quote(m22), quote(m23), quote(m24), quote(m25), quote(m26), quote(m27), quote(m28),"
+    " quote(m29), quote(m30) FROM old ORDER BY id";
 // Hexadecimal DEFAULTs over 64 bits, after which SQLite refuses an INSERT
 // that leaves the column out ("hex literal too big"): a table of their own.
 const char* const kHexRows = "SELECT id, quote(h1), quote(h2), quote(h3) FROM hx ORDER BY id";

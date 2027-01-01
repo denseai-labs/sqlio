@@ -71,6 +71,13 @@ std::string insert_of_every_column(sqlio_db* db, const std::string& table) {
 // NULL or CHECK the values break), not by sqlio.
 bool wrote(int rc) { return rc == SQLIO_DONE || rc == SQLIO_CONSTRAINT; }
 
+// The binder's `unwritable` in a reason: INSERT and UPDATE refused, DELETE
+// not (the engine's two messages, as transaction/bind_table.cpp words them).
+bool refuses_insert_and_update(const std::string& reason) {
+  return reason.find("writing a table with ON CONFLICT clauses") != std::string::npos ||
+         reason.find("a CHECK of the table is not supported") != std::string::npos;
+}
+
 struct Case {
   const char* name;
   const char* schema;                           // run by SQLite
@@ -93,6 +100,10 @@ const Case kCases[] = {
      {{"t", "writable"}, {"c", "writable"}}, {{"t", ""}, {"c", ""}}},
     {"ON CONFLICT", "CREATE TABLE t(a NOT NULL ON CONFLICT IGNORE); INSERT INTO t VALUES (1)",
      true, {{"t", "limited"}}, {{"t", "M6-10 (ON CONFLICT)"}}},
+    // The table's own limit stays in its row in a file read-only for sqlio.
+    {"ON CONFLICT in a file with a view",
+     "CREATE TABLE t(a NOT NULL ON CONFLICT IGNORE); INSERT INTO t VALUES (1); CREATE VIEW v AS SELECT a FROM t",
+     false, {{"t", "read-only"}, {"v", "unreadable"}}, {{"t", "the file's row says what; M6-10 (ON CONFLICT)"}}},
     {"a CHECK outside the subset",
      "CREATE TABLE g(a CHECK (a GLOB 'x*'), b DEFAULT 3); INSERT INTO g VALUES ('x', 3); CREATE TABLE plain(a)", true,
      {{"g", "limited"}, {"plain", "writable"}}, {{"g", "M6.5-6 (built-in functions)"}}},
@@ -221,7 +232,7 @@ TEST(CompatibilityCheckTest, TheReportMatchesWhatStatementsDo) {
       // M6-6b, FR-SQL-05: distinguish limits on INSERT from DROP TABLE alone.
       const bool insert_limited = r.reason.find("foreign key") != std::string::npos ||
                                   r.reason.find("whose DEFAULT") != std::string::npos ||
-                                  r.reason.find("INSERT and UPDATE") != std::string::npos;
+                                  refuses_insert_and_update(r.reason);
       EXPECT_EQ(wrote(inserted), r.access == "writable" || (r.access == "limited" && !insert_limited))
           << r.reason << " (" << inserted << ")";
       ASSERT_EQ(run(db, "ROLLBACK"), SQLIO_DONE);
@@ -234,7 +245,7 @@ TEST(CompatibilityCheckTest, TheReportMatchesWhatStatementsDo) {
       const std::string insert = insert_of_every_column(db, r.name);
       ASSERT_EQ(run(db, "BEGIN"), SQLIO_DONE);
       const int inserted = run(db, insert);
-      const bool restricted = r.reason.find("INSERT and UPDATE") != std::string::npos;
+      const bool restricted = r.access == "limited" && refuses_insert_and_update(r.reason);
       EXPECT_EQ(wrote(inserted), r.access == "writable" || (r.access == "limited" && !restricted))
           << insert << ": " << r.reason << " (" << inserted << ")";
       if (restricted) {

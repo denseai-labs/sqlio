@@ -58,7 +58,7 @@ Option A.
 
 ### Savepoints
 
-Index entries are part of the write set, so `ROLLBACK TO` (M6-6) takes them back with the rows; the reads recorded since a savepoint, like those before it, stay in the read set after `ROLLBACK TO`, which is stricter than needed and never wrong (a failure of such a read is `CONFLICT`, see Uniqueness), and the uniqueness checks at commit come from the final write set.
+Index entries are part of the write set, so `ROLLBACK TO` (M6-6) takes them back with the rows; the reads recorded since a savepoint, like those before it, stay in the read set after `ROLLBACK TO`, which is stricter than needed and never wrong (a failure of such a read is `CONFLICT`, see Uniqueness); every unique range an insert read is checked at commit, taken back or not, and only the classification (`CONSTRAINT` for a key still held, `CONFLICT` otherwise) comes from the final write set.
 
 ## Consequences
 

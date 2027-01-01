@@ -138,6 +138,10 @@ Result<FileCheck> check_database(Database& db, Transaction& txn) {
   struct Limits {
     std::vector<std::string> write;  // statements refused on a table otherwise written
     std::vector<std::string> read;   // rows refused on a table otherwise read
+    // The binder's `unwritable`: INSERT and UPDATE refused, DELETE not. It is
+    // the table's own limit, so it is reported whether the table is written
+    // or read-only for another reason (the file's), as `read` is.
+    std::vector<std::string> insert_update;
   };
   std::vector<Limits> limits;
   for (const catalog::CatalogEntry& e : entries.value()) {
@@ -157,9 +161,9 @@ Result<FileCheck> check_database(Database& db, Transaction& txn) {
         table.access = Access::kReadOnly;
         table.reasons.push_back(text_of(b.read_only));
       }
-      // The binder bypasses these constraints for DELETE. A file-wide
-      // write refusal still takes precedence over this operation limit.
-      if (!b.unwritable.ok()) limit.write.push_back(text_of(b.unwritable) + " (INSERT and UPDATE refused)");
+      // The binder bypasses these constraints for DELETE (binder.cpp): the
+      // engine's message as the refused statements give it.
+      if (!b.unwritable.ok()) limit.insert_update.push_back(text_of(b.unwritable));
       // binder.cpp's kDefaultUnsupported: a DEFAULT (not the rowid's)
       // outside the subset refuses an INSERT that leaves its column out (one
       // SQLite refuses too gives SQLite's error: no limit of sqlio's).
@@ -211,11 +215,15 @@ Result<FileCheck> check_database(Database& db, Transaction& txn) {
       table.access = Access::kReadOnly;
       table.reasons.emplace_back(kFileReadOnly);
     }
+    const std::vector<std::string>& insert_update = limits[i].insert_update;
     if (table.access == Access::kReadOnly) {
+      table.reasons.insert(table.reasons.end(), insert_update.begin(), insert_update.end());
       table.reasons.insert(table.reasons.end(), limits[i].read.begin(), limits[i].read.end());
-    } else if (table.access == Access::kWritable && (!limits[i].write.empty() || !limits[i].read.empty())) {
+    } else if (table.access == Access::kWritable &&
+               (!insert_update.empty() || !limits[i].write.empty() || !limits[i].read.empty())) {
       table.access = Access::kLimited;
-      table.reasons = limits[i].write;
+      table.reasons = insert_update;
+      table.reasons.insert(table.reasons.end(), limits[i].write.begin(), limits[i].write.end());
       table.reasons.insert(table.reasons.end(), limits[i].read.begin(), limits[i].read.end());
     }
   }
