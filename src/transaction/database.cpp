@@ -139,6 +139,34 @@ Result<std::optional<ResolvedTable>> Database::resolve_table(Transaction& txn, c
   return std::optional<ResolvedTable>(std::move(resolved));
 }
 
+Result<std::vector<catalog::CatalogEntry>> Database::schema_entries(Transaction& txn) {
+  if (closed_) return kClosed;
+  if (catalog_ == nullptr) return catalog_status_;
+  Result<std::vector<catalog::CatalogEntry>> entries = list_catalog(txn, *catalog_);
+  if (!entries.ok()) return entries.status();
+  for (catalog::CatalogEntry& e : entries.value()) {
+    if (e.root_page == 0) e.root_page = catalog_->created_root(e.object_id).value_or(0);
+  }
+  return entries;
+}
+
+Result<bool> Database::foreign_keys_possible() {
+  std::lock_guard<std::mutex> guard(foreign_keys_mutex_);
+  if (foreign_keys_possible_) return *foreign_keys_possible_;
+  std::unique_ptr<Transaction> txn = manager().begin();
+  Result<std::vector<catalog::CatalogEntry>> entries = schema_entries(*txn);
+  (void)manager().commit(*txn);  // it read only
+  if (!entries.ok()) return entries.status();
+  bool possible = false;
+  for (const catalog::CatalogEntry& e : entries.value()) {
+    if (e.type != "table" || schemadef::is_virtual_table(e.sql)) continue;
+    Result<std::shared_ptr<const schemadef::TableSchema>> t = schema_of(e.sql);
+    if (!t.ok() || !t.value()->foreign_keys.empty()) possible = true;
+  }
+  foreign_keys_possible_ = possible;
+  return possible;
+}
+
 Database::~Database() { (void)close(); }
 
 Result<VersionedTable*> Database::table(const std::string& name) {

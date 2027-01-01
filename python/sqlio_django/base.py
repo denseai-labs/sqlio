@@ -90,7 +90,12 @@ class DatabaseWrapper(sqlite_base.DatabaseWrapper):
         # answers sqlite_compileoption_used('ENABLE_MATH_FUNCTIONS') with 0,
         # so Django registers its own math functions too.
         register_functions(conn)
-        # M6-3: PRAGMA foreign_keys = ON and PRAGMA legacy_alter_table = OFF.
+        # As Django's (M6-3). Foreign keys are enforced from M6-11; until
+        # then sqlio refuses to write a table a foreign key joins while this
+        # is on, rather than write it unchecked (sqlio_django cannot create
+        # such tables before M6-4 anyway).
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA legacy_alter_table = OFF")
         for init_command in self.init_commands:
             if init_command := init_command.strip():
                 conn.execute(init_command)

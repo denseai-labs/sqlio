@@ -17,6 +17,7 @@
 #include "sql/ast.h"
 #include "sql/value.h"
 
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -36,7 +37,13 @@ struct ColumnSchema {
   std::string collation = "BINARY";               // COLLATE (the last one), as written
   bool not_null = false;  // NOT NULL, or as SQLite adds it (WITHOUT ROWID, STRICT keys)
   bool has_default = false;
+  // The DEFAULT's text as PRAGMA table_info gives it (sqlite3AddDefaultValue:
+  // the span written, spaces trimmed at both ends); none without a DEFAULT.
+  std::optional<std::string> default_text;
   bool primary_key = false;  // part of the PRIMARY KEY (SQLite's COLFLAG_PRIMKEY)
+  // Its place in the PRIMARY KEY from 1 (PRAGMA table_info's pk): 1 for the
+  // rowid's column, the position in the key's index otherwise; 0 if none.
+  int pk_position = 0;
   Generated generated = Generated::kNo;  // a VIRTUAL column is not stored in records
 };
 
@@ -52,6 +59,15 @@ struct KeyPart {
 struct IndexKey {
   bool primary = false;  // a PRIMARY KEY (else UNIQUE)
   std::vector<KeyPart> parts;
+};
+
+// A FOREIGN KEY or a column's REFERENCES (sqlite3CreateForeignKey).
+struct ForeignKey {
+  std::vector<std::string> from;  // this table's columns, as the table declares them
+  std::string table;              // the parent table, as written
+  std::vector<std::string> to;    // its columns; empty: its PRIMARY KEY
+  std::string on_delete = "NO ACTION";
+  std::string on_update = "NO ACTION";
 };
 
 struct TableSchema {
@@ -79,6 +95,10 @@ struct TableSchema {
   // expression or has NULLS FIRST/LAST, which SQLite refuses:
   // automatic_indexes is then partial.
   bool keys_resolved = true;
+  // The foreign keys in the order written (a column's with it, table
+  // constraints after the columns). SQLite keeps them in a list it
+  // prepends to, so PRAGMA foreign_key_list numbers them from the last.
+  std::vector<ForeignKey> foreign_keys;
 
   // The column `name` (compared as SQLite compares names: ASCII letters in
   // any case), or -1.
@@ -95,6 +115,10 @@ struct TableSchema {
 // column has BLOB affinity and key columns other than the rowid are NOT
 // NULL.
 Result<TableSchema> table_schema(std::string_view sql);
+
+// Whether `sql` is a CREATE VIRTUAL TABLE statement (sqlite_schema keeps
+// those as tables too).
+bool is_virtual_table(std::string_view sql);
 
 // SQLite's comparison of names (sqlite3StrICmp): ASCII letters fold.
 bool same_name(std::string_view a, std::string_view b) noexcept;

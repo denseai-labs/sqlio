@@ -14,7 +14,7 @@ Per area, as [ADR-0013](../adr/0013-compatibility-strategy.md) measures it. Base
 | SQL | A single-table subset. SQL Logic Test, committed subset (evidence, select1-5, ten random/expr files): 51,569 records pass, 59,746 skipped with reasons, 0 fail | SLT (M4-11b); SQLite's TCL tests from M6-14; the ❌ rows below |
 | C API | 62 `sqlio_` equivalents of SQLite functions (ADR-0010); SQLite 3.55.0's `sqlite3.h` declares 308 functions (distinct `sqlite3_*` names declared `SQLITE_API`, 9 deprecated and 2 R*Tree among them; many not provided by ADR-0008). Bindings written for SQLite do not link against sqlio (other symbols) | The equivalents of the functions the main bindings call, from M6.5-1's survey |
 | Python API | `Cursor` and `Row`: every public name of `sqlite3`'s. `Connection`: 27 of 42; missing `backup`, `blobopen`, `create_aggregate` (registered, evaluated from M6-8b), `create_collation`, `create_window_function`, `serialize`/`deserialize`, `set_authorizer`, `set_progress_handler`, `set_trace_callback`, `getconfig`/`setconfig`, `iterdump`, extension loading. Module: no `Blob`, authorizer and `DBCONFIG` constants, `sqlite_version`/`sqlite_version_info` | The public names of CPython 3.14's `sqlite3`, per class; a registered but unevaluated feature counts as missing |
-| Applications | Django 5.2 ([census](../django/census.md), reclassified on 0.0.2): of the 15,442 statement groups its test suite runs, 6,151 taken; of its 8,738 tests that run SQL, 198 with every statement taken (blocked first by PRAGMA, SAVEPOINT, RETURNING, joins, `COUNT`) | The census (M6-1), reclassified after each M6 task; Django's agreed suites at Gates M6a and M6b |
+| Applications | Django 5.2 ([census](../django/census.md), reclassified after M6-3): of the 15,442 statement groups its test suite runs, 6,714 taken (6,151 at 0.0.2); of its 8,738 tests that run SQL, 271 with every statement taken (198 at 0.0.2; blocked first by SAVEPOINT, the only blocker of 3,754, then RETURNING, joins, `COUNT`) | The census (M6-1), reclassified after each M6 task; Django's agreed suites at Gates M6a and M6b |
 | Behaviour | The same results, result codes and transaction outcomes as SQLite in the differential tests, except the intentional differences: the main ones below, all in SQL spec §9 | The differential tests; from M6-14 each difference marked by design (its ADR or decision) or a gap (its task) |
 
 ## SQL
@@ -41,7 +41,8 @@ Per area, as [ADR-0013](../adr/0013-compatibility-strategy.md) measures it. Base
 | SAVEPOINT / RELEASE / ROLLBACK TO | ❌ | M6 | |
 | ALTER TABLE | ❌ | M6 | Strategy driven by Django's schema editor |
 | CTEs (`WITH`), triggers, views | ❌ | M6.5 (ADR-0013) | |
-| `PRAGMA`, `ATTACH`, `VACUUM`, `ANALYZE`, `REINDEX`, `EXPLAIN` | ❌ | M6+ | Only pragmas the Python driver or Django need (`journal_mode`, `wal_checkpoint`, `foreign_keys`, `table_info`, ..., ADR-0008), each listed here when added |
+| `PRAGMA` foreign_keys, legacy_alter_table, table_info, table_xinfo, index_list, index_info, foreign_key_list, foreign_key_check | 🟡 | M6-3 | As SQLite ([SQL spec §2.8](../sql/spec.md)); `foreign_key_check` of a table with foreign keys, and writes to tables a foreign key joins while `foreign_keys` is on, `UNSUPPORTED` until M6-11; an `index_list` of a table with conflict clauses `UNSUPPORTED` |
+| Other `PRAGMA`s, `ATTACH`, `VACUUM`, `ANALYZE`, `REINDEX`, `EXPLAIN` | ❌ | M6+ | Only pragmas the Python driver or applications need (ADR-0008, ADR-0013), each listed here when added; an unknown PRAGMA is `UNSUPPORTED`, where SQLite ignores it |
 | Extensions (FTS5, R*Tree, `load_extension`) | ❌ | — | Not provided (ADR-0008; NFR-SEC-01; project specification §2, non-goals) |
 
 ## Documented intentional differences

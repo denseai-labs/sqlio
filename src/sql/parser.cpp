@@ -1179,7 +1179,7 @@ class Parser {
         unsupported("EXPLAIN is not supported");
         return;
       case Tk::kPragma:
-        unsupported("PRAGMA is not supported");
+        pragma();
         return;
       case Tk::kVacuum:
       case Tk::kReindex:
@@ -1197,6 +1197,42 @@ class Parser {
         syntax_error();
         return;
     }
+  }
+
+  // PRAGMA nm [dbnm] [EQ nmnum | LP nmnum RP | EQ minus_num | LP minus_num RP]
+  // (parse.y): nmnum is a number with an optional +, a name, ON, DELETE or
+  // DEFAULT; minus_num a number after -.
+  void pragma() {
+    st_->kind = StatementKind::kPragma;
+    Pragma& p = st_->pragma;
+    advance();  // PRAGMA
+    if (!name(&p.name)) return;
+    if (accept(Tk::kDot)) {
+      p.schema = std::move(p.name);
+      if (!name(&p.name)) return;
+    }
+    const bool eq = accept(Tk::kEq);
+    const bool lp = !eq && accept(Tk::kLp);
+    if (!eq && !lp) return;
+    p.has_value = true;
+    p.parenthesized = lp;
+    std::string sign;
+    if (at(Tk::kPlus) || at(Tk::kMinus)) {
+      if (at(Tk::kMinus)) sign = "-";
+      advance();
+      if (!(at(Tk::kInteger) || at(Tk::kFloat))) {
+        syntax_error();
+        return;
+      }
+    }
+    if (!failed_ && !tok_.end && (at(Tk::kInteger) || at(Tk::kFloat) || at(Tk::kOn) || at(Tk::kDelete) ||
+                                  at(Tk::kDefault))) {
+      p.value = sign + std::string(token_text());
+      advance();
+    } else if (!name(&p.value)) {
+      return;
+    }
+    if (lp) expect(Tk::kRp);
   }
 
   // trans_opt: [TRANSACTION [nm]].
@@ -1390,12 +1426,10 @@ class Parser {
   }
 
   // REFERENCES nm [(eidlist)] refargs.
-  bool references() {
-    std::string table;
-    if (!name(&table)) return false;
+  bool references(ForeignKeyClause* out) {
+    if (!name(&out->table)) return false;
     if (accept(Tk::kLp)) {
-      std::vector<std::string> columns;
-      if (!name_list(&columns) || !expect(Tk::kRp)) return false;
+      if (!name_list(&out->to) || !expect(Tk::kRp)) return false;
     }
     for (;;) {
       if (accept(Tk::kMatch)) {
@@ -1404,19 +1438,34 @@ class Parser {
         continue;
       }
       if (!accept(Tk::kOn)) break;
-      if (!(accept(Tk::kInsert) || accept(Tk::kDelete) || accept(Tk::kUpdate))) {
+      std::string* action = nullptr;  // ON INSERT: parsed, kept by no one
+      if (accept(Tk::kDelete)) {
+        action = &out->on_delete;
+      } else if (accept(Tk::kUpdate)) {
+        action = &out->on_update;
+      } else if (!accept(Tk::kInsert)) {
         syntax_error();
         return false;
       }
+      const char* chosen = nullptr;
       if (accept(Tk::kSet)) {
-        if (accept(Tk::kNull) || accept(Tk::kDefault)) continue;
-      } else if (accept(Tk::kCascade) || accept(Tk::kRestrict)) {
-        continue;
+        if (accept(Tk::kNull)) {
+          chosen = "SET NULL";
+        } else if (accept(Tk::kDefault)) {
+          chosen = "SET DEFAULT";
+        }
+      } else if (accept(Tk::kCascade)) {
+        chosen = "CASCADE";
+      } else if (accept(Tk::kRestrict)) {
+        chosen = "RESTRICT";
       } else if (accept(Tk::kNo)) {
-        if (accept(Tk::kAction)) continue;
+        if (accept(Tk::kAction)) chosen = "NO ACTION";
       }
-      syntax_error();
-      return false;
+      if (chosen == nullptr) {
+        syntax_error();
+        return false;
+      }
+      if (action != nullptr) *action = chosen;
     }
     return !failed_;
   }
@@ -1429,13 +1478,16 @@ class Parser {
     column->has_default = true;
     if (accept(Tk::kLp)) {
       column->default_value = constraint_expression();
-      return !failed_ && expect(Tk::kRp);
+      if (failed_) return false;
+      column->default_text = Span{start + 1, tok_.offset - (start + 1)};  // what the parentheses hold
+      return expect(Tk::kRp);
     }
     Tk sign = Tk::kIllegal;
     if (at(Tk::kPlus) || at(Tk::kMinus)) {
       sign = tok_.type;
       advance();
     }
+    if (!failed_ && !tok_.end) column->default_text = Span{start, tok_.offset + tok_.length - start};
     ExprId value = kNoExpr;
     switch (failed_ || tok_.end ? Tk::kSemi : tok_.type) {
       case Tk::kNull: case Tk::kFloat: case Tk::kBlob: case Tk::kInteger: case Tk::kQnumber:
@@ -1553,7 +1605,8 @@ class Parser {
         case Tk::kReferences:
           advance();
           column.references = true;
-          if (!references()) return false;
+          column.foreign_keys.emplace_back();
+          if (!references(&column.foreign_keys.back())) return false;
           continue;
         case Tk::kDeferrable:
           advance();
@@ -1648,7 +1701,7 @@ class Parser {
         advance();
         c.kind = ConstraintKind::kForeignKey;
         if (!expect(Tk::kKey) || !expect(Tk::kLp) || !name_list(&c.columns) || !expect(Tk::kRp) ||
-            !expect(Tk::kReferences) || !references()) {
+            !expect(Tk::kReferences) || !references(&c.foreign_key)) {
           return false;
         }
         if (at(Tk::kNot) || at(Tk::kDeferrable)) {

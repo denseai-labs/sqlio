@@ -16,6 +16,20 @@ const Status kDuplicateColumn(StatusCode::kError, "duplicate column name");
 const Status kTwoPrimaryKeys(StatusCode::kError, "table has more than one primary key");
 const Status kAutoincrement(StatusCode::kError, "AUTOINCREMENT is only allowed on an INTEGER PRIMARY KEY");
 const Status kAutoincrementWithoutRowid(StatusCode::kError, "AUTOINCREMENT is not allowed on WITHOUT ROWID tables");
+// sqlite3CreateForeignKey's refusals, in fixed texts.
+const Status kForeignKeyOneColumn(StatusCode::kError, "a column's foreign key should reference only one column");
+const Status kForeignKeyColumns(StatusCode::kError,
+                                "number of columns in foreign key does not match the number of columns in the "
+                                "referenced table");
+const Status kForeignKeyUnknownColumn(StatusCode::kError, "unknown column in foreign key definition");
+
+// sqlite3DbSpanDup: the text without the spaces at either end.
+std::string trimmed(std::string_view text) {
+  const auto space = [](char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v'; };
+  while (!text.empty() && space(text.front())) text.remove_prefix(1);
+  while (!text.empty() && space(text.back())) text.remove_suffix(1);
+  return std::string(text);
+}
 
 char lower(char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c; }
 char upper(char c) { return c >= 'a' && c <= 'z' ? static_cast<char>(c - 'a' + 'A') : c; }
@@ -107,6 +121,23 @@ ColumnType column_type(std::string_view t) {
 
 }  // namespace
 
+bool is_virtual_table(std::string_view sql) {
+  const std::string copy(sql);
+  const auto* z = reinterpret_cast<const unsigned char*>(copy.c_str());
+  std::size_t at = 0;
+  int words = 0;
+  while (at < copy.size() && words < 2) {
+    sql::Tk tk = sql::Tk::kIllegal;
+    const std::size_t n = sql::get_token(z + at, &tk);
+    if (n == 0) break;
+    if (tk != sql::Tk::kSpace && tk != sql::Tk::kComment) {
+      if (++words == 2) return same_name(copy.substr(at, n), "virtual");
+    }
+    at += n;
+  }
+  return false;
+}
+
 bool same_name(std::string_view a, std::string_view b) noexcept {
   if (a.size() != b.size()) return false;
   for (std::size_t i = 0; i < a.size(); ++i) {
@@ -146,12 +177,17 @@ Result<TableSchema> table_schema(std::string_view sql) {
     if (def.has_collation) column.collation = def.collation;
     column.not_null = def.not_null;
     column.has_default = def.has_default;
+    if (def.has_default) column.default_text = trimmed(sql.substr(def.default_text.offset, def.default_text.length));
     if (!def.checks.empty()) table.has_check = true;
     if (def.has_conflict_clause) table.has_conflict_clause = true;
     if (def.generated) {
       std::string kind = def.generated_kind;
       std::transform(kind.begin(), kind.end(), kind.begin(), upper);
       column.generated = kind == "STORED" ? Generated::kStored : Generated::kVirtual;
+    }
+    for (const sql::ForeignKeyClause& fk : def.foreign_keys) {
+      if (fk.to.size() > 1) return kForeignKeyOneColumn;
+      table.foreign_keys.push_back(ForeignKey{{def.name}, fk.table, fk.to, fk.on_delete, fk.on_update});
     }
     integer_type.push_back(type.integer);
     any_type.push_back(type.declared == "ANY");
@@ -179,6 +215,18 @@ Result<TableSchema> table_schema(std::string_view sql) {
   for (const sql::TableConstraint& c : ct.constraints) {
     if (c.kind == sql::ConstraintKind::kCheck) table.has_check = true;
     if (c.has_conflict_clause) table.has_conflict_clause = true;
+    if (c.kind == sql::ConstraintKind::kForeignKey) {
+      if (!c.foreign_key.to.empty() && c.foreign_key.to.size() != c.columns.size()) return kForeignKeyColumns;
+      std::vector<std::string> from;  // as the table declares them (pTab->aCol[iFrom].zCnName)
+      for (const std::string& name : c.columns) {
+        const int column = table.find_column(name);
+        if (column < 0) return kForeignKeyUnknownColumn;
+        from.push_back(table.columns[static_cast<std::size_t>(column)].name);
+      }
+      table.foreign_keys.push_back(
+          ForeignKey{std::move(from), c.foreign_key.table, c.foreign_key.to, c.foreign_key.on_delete,
+                     c.foreign_key.on_update});
+    }
     if (c.kind != sql::ConstraintKind::kPrimaryKey) continue;
     if (table.has_primary_key) return kTwoPrimaryKeys;
     table.has_primary_key = true;
@@ -264,16 +312,29 @@ Result<TableSchema> table_schema(std::string_view sql) {
   }
   for (IndexKey& key : keys) {
     bool duplicate = false;
-    for (const IndexKey& earlier : table.automatic_indexes) {
+    for (IndexKey& earlier : table.automatic_indexes) {
       if (earlier.parts.size() != key.parts.size()) continue;
       bool same = true;
       for (std::size_t k = 0; same && k < key.parts.size(); ++k) {
         same = earlier.parts[k].column == key.parts[k].column &&
                same_name(earlier.parts[k].collation, key.parts[k].collation);
       }
+      // A PRIMARY KEY like an earlier UNIQUE makes that index the primary
+      // one (sqlite3CreateIndex: pIdx->idxType = SQLITE_IDXTYPE_PRIMARYKEY).
+      if (same && key.primary) earlier.primary = true;
       duplicate = duplicate || same;
     }
     if (!duplicate) table.automatic_indexes.push_back(std::move(key));
+  }
+  // PRAGMA table_info's pk: 1 for the rowid's column; else the place in
+  // the PRIMARY KEY's index (sqlite3PrimaryKeyIndex).
+  if (table.rowid_alias >= 0) table.columns[static_cast<std::size_t>(table.rowid_alias)].pk_position = 1;
+  for (const IndexKey& key : table.automatic_indexes) {
+    if (!key.primary) continue;
+    for (std::size_t k = 0; k < key.parts.size(); ++k) {
+      ColumnSchema& c = table.columns[static_cast<std::size_t>(key.parts[k].column)];
+      if (c.pk_position == 0) c.pk_position = static_cast<int>(k) + 1;
+    }
   }
   return table;
 }

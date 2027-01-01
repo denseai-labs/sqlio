@@ -102,7 +102,7 @@ An exception during a commit whose outcome is unknown (the WAL sync failed: `SQL
 
 | Topic | `sqlite3` | `sqlio` |
 |---|---|---|
-| SQL | All of SQLite | The [subset](sql/spec.md): one table per statement, no joins, subqueries, aggregates, indexes, constraints beyond the rowid, savepoints, ALTER or PRAGMA yet (M6); anything outside it fails with `OperationalError`, never approximated |
+| SQL | All of SQLite | The [subset](sql/spec.md): one table per statement, no joins, subqueries, aggregates, indexes, constraints beyond the rowid, savepoints or ALTER yet (M6), and only the PRAGMAs Django uses (M6-3; another is `OperationalError`, where `sqlite3` ignores an unknown one); anything outside it fails with `OperationalError`, never approximated |
 | Writers | One at a time; others wait, then `SQLITE_BUSY` | Many at once; a conflicting commit fails with `SQLITE_BUSY_SNAPSHOT` and is retried by the application (above) |
 | `threadsafety` | 3 with the usual builds (connections may be shared) | 1 (threads may share the module, not connections; `check_same_thread=False` still works, calls waiting their turn) |
 | Version attributes | `sqlite_version`, `sqlite_version_info` | `sqlio_version` (also `__version__`); no `sqlite_version` |

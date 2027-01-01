@@ -163,7 +163,7 @@ def test_quote_value_adapts_with_sqlio():
     class Point:
         pass
 
-    editor = connection.SchemaEditorClass(connection)  # not entered: its PRAGMAs come in M6-3
+    editor = connection.SchemaEditorClass(connection)
     assert editor.quote_value(datetime.date(2024, 5, 6)) == "'2024-05-06'"
     assert editor.quote_value(decimal.Decimal("1.5")) == "'1.5'"
     sqlio.register_adapter(Point, lambda p: "a point")
@@ -227,6 +227,43 @@ def test_quote_value_ignores_an_adapter_raising_programming_error(monkeypatch):
     monkeypatch.setitem(sqlio.adapters, (str, sqlio.PrepareProtocol), refuse)
     editor = connection.SchemaEditorClass(connection)
     assert editor.quote_value("plain") == "'plain'"
+
+
+def test_the_connection_pragmas_are_djangos():
+    # Django connects with PRAGMA foreign_keys = ON and legacy_alter_table
+    # = OFF (M6-3).
+    connection.ensure_connection()
+    with connection.cursor() as cursor:
+        cursor.execute("PRAGMA foreign_keys")
+        assert cursor.fetchone() == (1,)
+        cursor.execute("PRAGMA legacy_alter_table")
+        assert cursor.fetchone() == (0,)
+
+
+def test_the_schema_editor_turns_foreign_keys_off_and_back_on():
+    # Its __enter__ runs PRAGMA foreign_keys = OFF and checks it took; its
+    # __exit__ runs foreign_key_check and turns them on again (M6-3).
+    with connection.schema_editor() as editor:
+        with connection.cursor() as cursor:
+            cursor.execute("PRAGMA foreign_keys")
+            assert cursor.fetchone() == (0,)
+        editor.execute("CREATE TABLE edited(a INTEGER PRIMARY KEY, b TEXT)")
+    with connection.cursor() as cursor:
+        cursor.execute("PRAGMA foreign_keys")
+        assert cursor.fetchone() == (1,)
+        cursor.execute("DROP TABLE edited")
+
+
+def test_introspection(table):
+    with connection.cursor() as cursor:
+        description = connection.introspection.get_table_description(cursor, "t")
+        assert [(d.name, d.type_code, d.null_ok, d.pk) for d in description] == [
+            ("a", "INTEGER", True, True), ("b", "TEXT", True, False)]
+        assert connection.introspection.get_primary_key_columns(cursor, "t") == ["a"]
+        assert connection.introspection.get_relations(cursor, "t") == {}
+        constraints = connection.introspection.get_constraints(cursor, "t")
+        assert constraints["__primary__"]["columns"] == ["a"]
+        assert "t" in [info.name for info in connection.introspection.get_table_list(cursor)]
 
 
 def test_dbshell_is_refused():

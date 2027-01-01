@@ -56,7 +56,7 @@ const std::vector<std::string> kOutsideTheSubset = {
     "UPDATE t SET (a, b) = (1, 2)", "DELETE FROM t RETURNING id",
     // §2.7 savepoints (M6)
     "SAVEPOINT s", "RELEASE s", "ROLLBACK TO s",
-    // §2.8
+    // §2.9 (PRAGMA user_version: not one of M6-3's, §2.8)
     "CREATE INDEX i ON t(a)", "DROP INDEX IF EXISTS i", "CREATE VIEW v AS SELECT 1", "DROP VIEW IF EXISTS v",
     "CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT 1; END", "DROP TRIGGER IF EXISTS tr",
     "ALTER TABLE t ADD COLUMN c", "ALTER TABLE t RENAME TO u", "PRAGMA user_version", "ATTACH ':memory:' AS x",

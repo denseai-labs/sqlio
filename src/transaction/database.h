@@ -129,6 +129,26 @@ class Database final : private catalog::CatalogFiles {
   // The catalog, or why sqlite_schema could not be read at open.
   Result<catalog::Catalog*> catalog();
 
+  // Whether a committed table may have foreign keys (M6-3): true once a
+  // table with foreign keys, or one sqlio cannot read (a virtual table
+  // excepted), was seen in the committed schema. Worked out once, in a read
+  // transaction of its own. sqlio itself creates no table with foreign keys
+  // until M6-4, so the committed set can only shrink: a false answer stays
+  // true, a true one may be stale (a dropped table), which only refuses
+  // more. M6-4 must set it when CREATE TABLE may declare foreign keys.
+  Result<bool> foreign_keys_possible();
+
+  // Every object of the schema as `txn` sees it (PRAGMA index_list and
+  // foreign_key_check, M6-3), in object id order (list_catalog); a root page a
+  // commit of this session gave is filled in. The transaction validates
+  // the read (list_catalog).
+  Result<std::vector<catalog::CatalogEntry>> schema_entries(Transaction& txn);
+  // The table defined by `sql` (a CREATE TABLE sqlite_schema keeps),
+  // parsed once and cached by text.
+  Result<std::shared_ptr<const schemadef::TableSchema>> table_definition(const std::string& sql) {
+    return schema_of(sql);
+  }
+
   // OK if statements may write (the database is open for writing and its
   // file writable for sqlio); UNSUPPORTED otherwise.
   Status writable() const { return check_writable(); }
@@ -228,6 +248,8 @@ class Database final : private catalog::CatalogFiles {
   std::unique_ptr<catalog::Catalog> catalog_;
   Status catalog_status_;  // why catalog_ is null
   mutable std::mutex schemas_mutex_;
+  std::mutex foreign_keys_mutex_;
+  std::optional<bool> foreign_keys_possible_;  // under foreign_keys_mutex_
   struct CachedSchema {
     std::shared_ptr<const schemadef::TableSchema> schema;
     std::list<const std::string*>::iterator position;  // in schemas_lru_

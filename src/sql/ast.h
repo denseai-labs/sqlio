@@ -115,6 +115,17 @@ struct Select {
 // hold any.
 enum class ConstraintKind : std::uint8_t { kPrimaryKey, kUnique, kCheck, kForeignKey };
 
+// REFERENCES nm [(eidlist)] refargs (M6-3; sqlite3CreateForeignKey): what
+// PRAGMA foreign_key_list shows. An action is the last ON DELETE or ON
+// UPDATE written (refargs: each replaces the one before); MATCH and ON
+// INSERT are parsed and kept by no one, as in SQLite.
+struct ForeignKeyClause {
+  std::string table;            // the parent table, dequoted
+  std::vector<std::string> to;  // its columns; empty: its PRIMARY KEY
+  std::string on_delete = "NO ACTION";
+  std::string on_update = "NO ACTION";
+};
+
 struct ColumnDefinition {
   std::string name;
   Span type;  // the type name as written, "(n)" or "(n, m)" included; empty without one
@@ -132,6 +143,11 @@ struct ColumnDefinition {
   std::string collation;
   std::vector<ExprId> checks;      // kNoExpr each in ParseMode::kSchema, which passes over them
   bool references = false;         // REFERENCES (a foreign key)
+  std::vector<ForeignKeyClause> foreign_keys;  // each REFERENCES, in the order written
+  // The DEFAULT's text as sqlite3AddDefaultValue keeps it (before
+  // trimming): a term's token, a sign through its term, an id, or what is
+  // between the parentheses of (expr).
+  Span default_text;
   bool generated = false;          // [GENERATED ALWAYS] AS (expr) [STORED|VIRTUAL]
   ExprId generated_value = kNoExpr;
   std::string generated_kind;      // the word after the expression, if any
@@ -146,6 +162,7 @@ struct TableConstraint {
   std::vector<OrderingTerm> terms;   // PRIMARY KEY and UNIQUE: their sortlist
   ExprId check = kNoExpr;            // CHECK (kNoExpr in ParseMode::kSchema)
   std::vector<std::string> columns;  // FOREIGN KEY: its columns
+  ForeignKeyClause foreign_key;      // FOREIGN KEY: what it references
   bool autoincrement = false;        // PRIMARY KEY (... AUTOINCREMENT)
   bool has_conflict_clause = false;
 };
@@ -215,6 +232,18 @@ enum class StatementKind : std::uint8_t {
   kUpdate,
   kDelete,
   kCreateIndex,
+  kPragma,
+};
+
+// PRAGMA [schema.]name [= value | (value)] (M6-3; sqlite3Pragma): the
+// value as SQLite hands it over, a name dequoted, a negative number with
+// its sign.
+struct Pragma {
+  std::string schema;  // empty without one
+  std::string name;
+  bool has_value = false;
+  bool parenthesized = false;  // (value) rather than = value
+  std::string value;
 };
 
 struct Statement {
@@ -227,6 +256,7 @@ struct Statement {
   Select select;
   Update update;
   Delete del;
+  Pragma pragma;
   std::vector<Expr> exprs;        // every expression node of the statement
   std::int32_t parameter_count = 0;  // the highest parameter number used
   // The name of each parameter number (index number - 1), as SQLite keeps

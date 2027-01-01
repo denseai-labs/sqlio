@@ -1,5 +1,7 @@
 #include "api/session.h"
 
+#include "api/pragma.h"
+
 #include "schema/table_schema.h"
 #include "core/check.h"
 #include "core/metrics.h"
@@ -12,6 +14,22 @@
 namespace sqlio {
 namespace api {
 namespace {
+
+// A PRAGMA's rows, worked out when it starts (SQLite computes them as it
+// prepares the statement) and handed out one step at a time.
+class PragmaQuery final : public exec::Query {
+ public:
+  explicit PragmaQuery(std::vector<std::vector<Value>> rows) : rows_(std::move(rows)) {}
+  Result<bool> next(std::vector<Value>* row) override {
+    if (next_ == rows_.size()) return false;
+    *row = std::move(rows_[next_++]);
+    return true;
+  }
+
+ private:
+  std::vector<std::vector<Value>> rows_;
+  std::size_t next_ = 0;
+};
 
 constexpr Status kNested(StatusCode::kError, "cannot start a transaction within a transaction");
 constexpr Status kNoCommit(StatusCode::kError, "cannot commit - no transaction is active");
@@ -113,6 +131,28 @@ Result<std::unique_ptr<Statement>> Session::prepare(std::string_view sql, std::s
   std::string text(sql.substr(0, parsed.tail));  // the parser's offsets count from its start
   std::unique_ptr<Statement> statement(new Statement(*this, std::move(text), std::move(parsed)));
   const sql::Statement& st = statement->parsed_.statement;
+  if (st.kind == sql::StatementKind::kPragma) {
+    // SQLite compiles a flag PRAGMA's effect into the statement: set (or
+    // read) here; foreign_keys is not changed inside a transaction.
+    Result<PragmaPlan> plan = prepare_pragma(st.pragma);
+    if (!plan.ok()) return plan.status();
+    if (plan.value().kind == PragmaKind::kForeignKeyCheck) {
+      std::unique_ptr<Transaction> temporary;
+      Transaction* txn = txn_.get();
+      if (txn == nullptr) {
+        temporary = db_.manager().begin();
+        txn = temporary.get();
+      }
+      const Status checked = check_pragma(plan.value(), db_, *txn);
+      if (temporary) (void)db_.manager().commit(*temporary);
+      if (!checked.ok()) return checked;
+    }
+    statement->names_ = plan.value().columns;
+    statement->decltypes_.assign(statement->names_.size(), std::nullopt);
+    statement->pragma_ = std::move(plan).value();
+  }
+  statement->pragma_generation_ = pragma_generation_;
+  statement->foreign_keys_at_prepare_ = pragma_flags_.foreign_keys;
   const bool ddl = st.kind == sql::StatementKind::kCreateTable || st.kind == sql::StatementKind::kDropTable;
   if (binds(st.kind) || ddl) {
     // Names resolved now, as SQLite prepares: in the open transaction, or a
@@ -153,7 +193,9 @@ TxnState Session::txn_state() const {
     // A table SELECT may own its snapshot or continue reading after
     // COMMIT or ROLLBACK. A SELECT without FROM reads no database.
     for (const Statement* s : statements_) {
-      if (s->state_ == Statement::State::kRows && s->parsed_.statement.select.has_from) return TxnState::kRead;
+      if (s->state_ == Statement::State::kRows && (s->parsed_.statement.select.has_from || s->reads_schema())) {
+        return TxnState::kRead;
+      }
     }
     return TxnState::kNone;
   }
@@ -253,13 +295,26 @@ Statement::~Statement() {
   session_.statements_.erase(this);
 }
 
+Result<PragmaPlan> Session::prepare_pragma(const sql::Pragma& pragma) {
+  Result<PragmaPlan> plan = plan_pragma(pragma, pragma_flags_);
+  if (!plan.ok() || !plan.value().sets) return plan;
+  if (plan.value().kind == PragmaKind::kLegacyAlterTable) pragma_flags_.legacy_alter_table = plan.value().flag;
+  if (plan.value().kind == PragmaKind::kForeignKeys && txn_ == nullptr) pragma_flags_.foreign_keys = plan.value().flag;
+  return plan;
+}
+
+bool Statement::reads_schema() const noexcept {
+  return pragma_ && pragma_->kind != PragmaKind::kForeignKeys && pragma_->kind != PragmaKind::kLegacyAlterTable;
+}
+
 bool Statement::readonly() const noexcept {
   switch (parsed_.statement.kind) {
     case sql::StatementKind::kBegin:  // IMMEDIATE and EXCLUSIVE take the write lock (OP_Transaction p2)
       return parsed_.statement.mode == sql::TransactionMode::kDeferred;
     case sql::StatementKind::kSelect:
     case sql::StatementKind::kCommit:
-    case sql::StatementKind::kRollback: return true;
+    case sql::StatementKind::kRollback:
+    case sql::StatementKind::kPragma: return true;
     default: return false;
   }
 }
@@ -491,10 +546,50 @@ Result<bool> Statement::start() {
       state_ = State::kRows;
       return next_row();
     }
+    case sql::StatementKind::kPragma: {
+      const bool flag = !reads_schema();
+      if (flag && pragma_generation_ != session_.pragma_generation_) {
+        // Expired by a flag PRAGMA that ran since: prepared again.
+        Result<PragmaPlan> plan = session_.prepare_pragma(st.pragma);
+        if (!plan.ok()) return plan.status();
+        pragma_ = std::move(plan).value();
+        pragma_generation_ = session_.pragma_generation_;
+      }
+      if (pragma_->columns.empty()) {  // a flag set: done at prepare; every statement expires (OP_Expire)
+        ++session_.pragma_generation_;
+        state_ = State::kDone;
+        return false;
+      }
+      // A table or index PRAGMA reads the schema in a transaction (SQLite's
+      // OP_Transaction: a read transaction until reset); a flag's value
+      // needs none.
+      Transaction* txn = session_.txn_.get();
+      if (txn == nullptr && !flag) {
+        own_ = db.manager().begin();
+        txn = own_.get();
+      }
+      Result<std::vector<std::vector<Value>>> rows =
+          flag ? Result<std::vector<std::vector<Value>>>(std::vector<std::vector<Value>>{
+                     {Value::of_integer(pragma_->flag ? 1 : 0)}})
+               : pragma_rows(*pragma_, db, *txn);
+      if (!rows.ok()) {
+        end_rows();
+        return rows.status();
+      }
+      query_ = std::make_unique<PragmaQuery>(std::move(rows).value());
+      reading_ = flag ? nullptr : txn;
+      state_ = State::kRows;
+      return next_row();
+    }
     default:
       break;
   }
-  // INSERT, UPDATE, DELETE, CREATE TABLE, DROP TABLE.
+  // INSERT, UPDATE, DELETE, CREATE TABLE, DROP TABLE. A statement a flag
+  // PRAGMA expired since is prepared again: it takes foreign_keys now.
+  if (pragma_generation_ != session_.pragma_generation_) {
+    pragma_generation_ = session_.pragma_generation_;
+    foreign_keys_at_prepare_ = session_.pragma_flags_.foreign_keys;
+  }
   if (session_.options_.read_only) return kReadOnlyConnection;  // it never changed anything to count
   if (session_.txn_) {
     exec::WriteResult result;
@@ -532,6 +627,20 @@ Status Statement::run_in(Transaction& txn, exec::WriteResult* result) {
     const Status fits = check_create_limits(db, txn, st.create_table, text_, session_.options_);
     if (!fits.ok()) return fits;
     return note_schema_change(db.create_table(txn, st.create_table, text_));
+  }
+  // Foreign keys are not enforced until M6-11: while foreign_keys is on
+  // (as the statement was prepared, SQLite's rule), a table a foreign key
+  // joins is not written unchecked.
+  if (foreign_keys_at_prepare_) {
+    const std::string* target = st.kind == sql::StatementKind::kInsert   ? &st.insert.table.name
+                                : st.kind == sql::StatementKind::kUpdate ? &st.update.table.name
+                                : st.kind == sql::StatementKind::kDelete ? &st.del.table.name
+                                : st.kind == sql::StatementKind::kDropTable ? &st.drop_table.table.name
+                                                                            : nullptr;
+    if (target != nullptr) {
+      const Status unenforced = check_unenforced_foreign_keys(db, txn, *target);
+      if (!unenforced.ok()) return unenforced;
+    }
   }
   if (st.kind == sql::StatementKind::kDropTable) {
     return note_schema_change(db.drop_table(txn, st.drop_table.table.name, st.drop_table.if_exists));

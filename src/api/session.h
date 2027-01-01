@@ -45,6 +45,7 @@
 // interrupt() may be called from any thread. Statements must go before
 // their session.
 
+#include "api/pragma.h"
 #include "core/limits.h"
 #include "core/result.h"
 #include "core/status.h"
@@ -144,6 +145,9 @@ class Session {
   // again when they changed since its binding).
   sql::FunctionRegistry& functions() noexcept { return functions_; }
   const sql::FunctionRegistry& functions() const noexcept { return functions_; }
+  // The PRAGMA flags foreign_keys and legacy_alter_table (M6-3).
+  const PragmaFlags& pragma_flags() const noexcept { return pragma_flags_; }
+
   // Whether a statement of the session is running (SQLite's nVdbeActive):
   // one that returned a row and was neither reset nor finished.
   bool has_active_statement() const noexcept;
@@ -170,6 +174,13 @@ class Session {
   std::int64_t changes_ = 0;
   std::int64_t total_changes_ = 0;
   std::int64_t last_insert_rowid_ = 0;
+  PragmaFlags pragma_flags_;
+  // Bumped when a PRAGMA that sets a flag runs: SQLite's OP_Expire, after
+  // which every flag PRAGMA prepared before is prepared again (read anew,
+  // set anew) when it next runs.
+  std::uint64_t pragma_generation_ = 0;
+  // Plans `pragma` as SQLite prepares it, applying a flag it sets.
+  Result<PragmaPlan> prepare_pragma(const sql::Pragma& pragma);
   TransactionRecord last_transaction_;
   sql::FunctionRegistry functions_;
 };
@@ -238,6 +249,8 @@ class Statement {
 
   Statement(Session& session, std::string text, sql::ParseResult parsed);
   Status bind_in(Transaction& txn);
+  // A table or index PRAGMA (M6-3): it reads the schema in a transaction.
+  bool reads_schema() const noexcept;
   Result<bool> start();
   Result<bool> next_row();
   Status run_autocommit();
@@ -274,6 +287,11 @@ class Statement {
   std::unique_ptr<Transaction> own_;  // an autocommit SELECT's
   bool prepared_ = false;             // Session::prepare is done with it
   Transaction* reading_ = nullptr;   // the session's transaction a SELECT reads in
+  std::optional<PragmaPlan> pragma_;  // a PRAGMA's plan, made at prepare (M6-3)
+  std::uint64_t pragma_generation_ = 0;  // the session's when prepared (or prepared again)
+  // foreign_keys when prepared: SQLite compiles a write's foreign key
+  // work in then, until a flag PRAGMA expires the statement.
+  bool foreign_keys_at_prepare_ = false;
   std::unique_ptr<exec::Query> query_;
   std::vector<Value> row_;
   State state_ = State::kReady;
