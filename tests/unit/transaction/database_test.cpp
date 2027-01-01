@@ -1234,9 +1234,13 @@ TEST(DatabaseTest, AutocommitRetriesWaitForVisibilityThroughConnections) {
   constexpr int kThreads = 4;
   constexpr int kIncrements = 25;
   std::atomic<int> failures{0};
+  std::atomic<int> ready{0};
   std::vector<std::thread> threads;
   for (int i = 0; i < kThreads; ++i) {
     threads.emplace_back([&] {
+      // Every thread starts once all are running, so that they overlap.
+      ready.fetch_add(1);
+      while (ready.load() < kThreads) std::this_thread::yield();
       ConnectionOptions options;
       options.max_autocommit_retries = 1000;
       options.timeout = std::chrono::seconds(60);
@@ -1246,6 +1250,9 @@ TEST(DatabaseTest, AutocommitRetriesWaitForVisibilityThroughConnections) {
           const Result<Lookup> current = ctx.get(*c, key(1));
           if (!current.ok()) return current.status();
           const int value = std::stoi(text_of(current.value().value));
+          // Between the read and the write, so that the connections overlap
+          // (and conflict) even when a loaded machine runs them one by one.
+          std::this_thread::sleep_for(std::chrono::microseconds(200));
           return ctx.put(*c, key(1), record(std::to_string(value + 1)));
         });
         if (!status.ok()) failures.fetch_add(1);

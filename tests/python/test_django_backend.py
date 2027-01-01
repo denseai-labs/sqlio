@@ -266,6 +266,42 @@ def test_introspection(table):
         assert "t" in [info.name for info in connection.introspection.get_table_list(cursor)]
 
 
+def test_nested_atomic_blocks_are_savepoints(table):
+    # M6-6: an inner atomic() is a savepoint; leaving it with an exception
+    # rolls back to it, and the outer block commits the rest.
+    with transaction.atomic():
+        with connection.cursor() as cursor:
+            cursor.execute("INSERT INTO t VALUES (1, 'outer')")
+        with pytest.raises(ZeroDivisionError):
+            with transaction.atomic():
+                with connection.cursor() as cursor:
+                    cursor.execute("INSERT INTO t VALUES (2, 'inner')")
+                1 / 0
+        with transaction.atomic():
+            with connection.cursor() as cursor:
+                cursor.execute("INSERT INTO t VALUES (3, 'inner, kept')")
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT a FROM t ORDER BY a")
+        assert cursor.fetchall() == [(1,), (3,)]
+
+
+def test_the_savepoint_api(table):
+    with transaction.atomic():
+        with connection.cursor() as cursor:
+            cursor.execute("INSERT INTO t VALUES (1, 'a')")
+        sid = transaction.savepoint()
+        with connection.cursor() as cursor:
+            cursor.execute("INSERT INTO t VALUES (2, 'b')")
+        transaction.savepoint_rollback(sid)
+        sid = transaction.savepoint()
+        with connection.cursor() as cursor:
+            cursor.execute("INSERT INTO t VALUES (3, 'c')")
+        transaction.savepoint_commit(sid)
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT a FROM t ORDER BY a")
+        assert cursor.fetchall() == [(1,), (3,)]
+
+
 def test_dbshell_is_refused():
     with pytest.raises(ImproperlyConfigured, match="dbshell"):
         connection.client.settings_to_cmd_args_env(connection.settings_dict, [])

@@ -45,6 +45,7 @@ add_executable(sqlio_unit_tests
   capi/pragma_test.cpp
   capi/open_target_test.cpp
   capi/result_codes_test.cpp
+  capi/savepoint_test.cpp
   capi/shared_memory_test.cpp
   exec/executor_test.cpp
   sql/binder_test.cpp

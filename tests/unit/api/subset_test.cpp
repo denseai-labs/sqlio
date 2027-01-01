@@ -54,8 +54,6 @@ const std::vector<std::string> kOutsideTheSubset = {
     // §2.5 UPDATE, DELETE
     "UPDATE t SET a = 1 FROM t AS u", "UPDATE OR IGNORE t SET a = 1", "UPDATE t SET a = 1 RETURNING id",
     "UPDATE t SET (a, b) = (1, 2)", "DELETE FROM t RETURNING id",
-    // §2.7 savepoints (M6)
-    "SAVEPOINT s", "RELEASE s", "ROLLBACK TO s",
     // §2.9 (PRAGMA user_version: not one of M6-3's, §2.8)
     "CREATE INDEX i ON t(a)", "DROP INDEX IF EXISTS i", "CREATE VIEW v AS SELECT 1", "DROP VIEW IF EXISTS v",
     "CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT 1; END", "DROP TRIGGER IF EXISTS tr",
@@ -103,7 +101,7 @@ TEST(SubsetTest, EverythingOutsideTheSubsetIsUnsupported) {
     }
     EXPECT_EQ(status.code(), StatusCode::kUnsupported) << sql << ": " << status.to_string();
     EXPECT_NE(status.detail(), StatusDetail::kReadOnly) << sql;
-    if (!session.autocommit()) {  // SAVEPOINT must not have opened a transaction
+    if (!session.autocommit()) {  // nothing refused may leave a transaction open
       ADD_FAILURE() << sql << " left a transaction open";
       Result<std::unique_ptr<Statement>> rollback = session.prepare("ROLLBACK");
       if (rollback.ok()) (void)rollback.value()->step();

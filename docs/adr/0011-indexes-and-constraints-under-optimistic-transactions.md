@@ -38,7 +38,7 @@ Option A.
 
 - A UNIQUE index (and a PRIMARY KEY that is not the rowid) follows ADR-0001's insert rule for every key it gets, over the key without the rowid (the *unique key*):
   - **At the statement:** the unique key is checked against the snapshot plus own writes *and* against the newest accepted entries. If a live entry with that unique key and another rowid exists in either, the statement fails with `CONSTRAINT` (`SQLITE_CONSTRAINT_UNIQUE` or `_PRIMARYKEY`), as in SQLite, and the live entry it failed on (its key and CTS) is recorded as a read, validated in step 1, so a transaction that acts on the key's existence (Django's `get_or_create`, `INSERT OR IGNORE`, upsert) conflicts if a concurrent commit removes it. Otherwise the unique key is recorded as an absent range: every entry with that unique key, whatever its rowid, except the rowids of the transaction's own writes.
-  - **At commit:** the absent ranges are validated in step 3, as ADR-0001's absent-key check for inserts: an entry with that unique key that another transaction committed since the snapshot and that is live fails the commit with `CONSTRAINT`; a tombstone counts as absent; anything else changed in the range is `CONFLICT` (step 4's rule). The checks are taken from the transaction's final write set: a unique key whose insert a `ROLLBACK TO` took back is no longer checked as an insert, and reads recorded before the savepoint that stay in the read set are classified `CONFLICT`, never `CONSTRAINT`.
+  - **At commit:** the absent ranges are validated in step 3, as ADR-0001's absent-key check for inserts: an entry with that unique key that another transaction committed since the snapshot and that is live fails the commit with `CONSTRAINT`; a tombstone counts as absent; anything else changed in the range is `CONFLICT` (step 4's rule). The checks are taken from the transaction's final write set: a unique key whose insert a `ROLLBACK TO` took back is no longer checked as an insert, and reads recorded since the savepoint (like those before it) that stay in the read set are classified `CONFLICT`, never `CONSTRAINT`.
 - A key with a NULL in any column is not checked: SQLite allows any number of them.
 - A lost race therefore surfaces as `IntegrityError` at commit, as ADR-0001 already does for rowids and the compatibility matrix documents; SQLite, with one writer, would have failed the second statement instead. A key taken and freed again by others before the commit (another transaction inserts it and a third deletes it, both committed) leaves only a tombstone, so the commit succeeds: serializable, as the key is free at the commit point.
 
@@ -58,7 +58,7 @@ Option A.
 
 ### Savepoints
 
-Index entries are part of the write set, so `ROLLBACK TO` (M6-6) takes them back with the rows; the reads recorded before a savepoint stay in the read set after `ROLLBACK TO`, which is stricter than needed and never wrong (a failure of such a read is `CONFLICT`, see Uniqueness), and the uniqueness checks at commit come from the final write set.
+Index entries are part of the write set, so `ROLLBACK TO` (M6-6) takes them back with the rows; the reads recorded since a savepoint, like those before it, stay in the read set after `ROLLBACK TO`, which is stricter than needed and never wrong (a failure of such a read is `CONFLICT`, see Uniqueness), and the uniqueness checks at commit come from the final write set.
 
 ## Consequences
 

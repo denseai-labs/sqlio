@@ -31,6 +31,7 @@ class PragmaQuery final : public exec::Query {
   std::size_t next_ = 0;
 };
 
+constexpr Status kNoSuchSavepoint(StatusCode::kError, "no such savepoint");
 constexpr Status kNested(StatusCode::kError, "cannot start a transaction within a transaction");
 constexpr Status kNoCommit(StatusCode::kError, "cannot commit - no transaction is active");
 constexpr Status kNoRollback(StatusCode::kError, "cannot rollback - no transaction is active");
@@ -224,6 +225,7 @@ Status Session::commit() {
   }
   record(*txn_);
   txn_.reset();
+  savepoints_.clear();
   schema_changed_ = false;
   if (committed.ok()) db_.after_commit();
   return committed;
@@ -245,7 +247,56 @@ void Session::rollback() {
   db_.manager().rollback(*txn_, keep_reads);
   record(*txn_);
   txn_.reset();
+  savepoints_.clear();
   schema_changed_ = false;
+}
+
+Status Session::savepoint_statement(const sql::Statement& st) {
+  if (st.kind == sql::StatementKind::kSavepoint) {
+    const bool opens = txn_ == nullptr;  // outside a transaction it begins one (DEFERRED)
+    if (opens) {
+      schema_changed_ = false;
+      txn_ = db_.manager().begin();
+    }
+    const std::size_t number = txn_->savepoint();
+    try {
+      savepoints_.push_back(Savepoint{st.savepoint, number, opens});
+    } catch (...) {
+      txn_->release(number);
+      if (opens) rollback();
+      throw;
+    }
+    return Status::Ok();
+  }
+  // The newest savepoint of that name (sqlite3StrICmp).
+  std::size_t found = savepoints_.size();
+  for (std::size_t i = savepoints_.size(); i-- > 0;) {
+    if (schemadef::same_name(savepoints_[i].name, st.savepoint)) {
+      found = i;
+      break;
+    }
+  }
+  if (found == savepoints_.size()) return kNoSuchSavepoint;
+  if (st.kind == sql::StatementKind::kRollbackTo) {
+    txn_->rollback_to(savepoints_[found].number);
+    savepoints_.resize(found + 1);
+    // As SQLite's OP_Savepoint (sqlite3BtreeTripAllCursors): a SELECT reading
+    // in the transaction reads on in the restored state (its cursor re-reads
+    // past what it returned), unless the transaction changed the schema:
+    // then it fails with ABORT_ROLLBACK.
+    if (schema_changed_) {
+      for (Statement* s : statements_) {
+        if (s->reading_ == txn_.get()) s->abort();
+      }
+    }
+    return Status::Ok();
+  }
+  // RELEASE of the savepoint that began the transaction commits it (and a
+  // commit that must wait for the exclusive writer keeps it, as COMMIT).
+  if (found == 0 && savepoints_[0].opened) return commit();
+  txn_->release(savepoints_[found].number);
+  savepoints_.resize(found);
+  return Status::Ok();
 }
 
 void Session::record(const Transaction& txn) noexcept {
@@ -314,7 +365,10 @@ bool Statement::readonly() const noexcept {
     case sql::StatementKind::kSelect:
     case sql::StatementKind::kCommit:
     case sql::StatementKind::kRollback:
-    case sql::StatementKind::kPragma: return true;
+    case sql::StatementKind::kPragma:
+    case sql::StatementKind::kSavepoint:
+    case sql::StatementKind::kRelease:
+    case sql::StatementKind::kRollbackTo: return true;
     default: return false;
   }
 }
@@ -515,6 +569,14 @@ Result<bool> Statement::start() {
       session_.rollback();
       state_ = State::kDone;
       return false;
+    case sql::StatementKind::kSavepoint:
+    case sql::StatementKind::kRelease:
+    case sql::StatementKind::kRollbackTo: {
+      const Status done = session_.savepoint_statement(st);
+      state_ = State::kDone;
+      if (!done.ok()) return done;
+      return false;
+    }
     case sql::StatementKind::kSelect: {
       Transaction* txn = session_.txn_.get();
       if (txn == nullptr) {

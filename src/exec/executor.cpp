@@ -156,10 +156,10 @@ class Scanner {
 
   // The next row: true, or false at the end.
   Result<bool> next(Row* row) {
-    // A ROLLBACK that kept reads since the batch came: its unread rows may hold
-    // the transaction's own writes. Drop them and read the snapshot on from
-    // right after the last row returned, as SQLite re-seeks its cursor in the
-    // rolled-back tree (sqlite3BtreeTripAllCursors; M5-6).
+    // A ROLLBACK that kept reads (M5-6), or a ROLLBACK TO (M6-6), since the
+    // batch came: its unread rows may hold writes taken back. Drop them and
+    // read on from right after the last row returned, as SQLite re-seeks its
+    // cursor in the rolled-back tree (sqlite3BtreeTripAllCursors).
     if (cursor_ && cursor_->rollbacks() != rollbacks_seen_) {
       rollbacks_seen_ = cursor_->rollbacks();
       rows_.clear();

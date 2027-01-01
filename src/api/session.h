@@ -175,6 +175,18 @@ class Session {
   std::int64_t total_changes_ = 0;
   std::int64_t last_insert_rowid_ = 0;
   PragmaFlags pragma_flags_;
+  // The savepoints of txn_, oldest first (M6-6; SQLite's db->pSavepoint):
+  // each name as written and its number in the transaction. `opened` marks
+  // a SAVEPOINT that began the transaction (SQLite's isTransaction): its
+  // RELEASE commits.
+  struct Savepoint {
+    std::string name;
+    std::size_t number = 0;
+    bool opened = false;
+  };
+  std::vector<Savepoint> savepoints_;
+  // SAVEPOINT, RELEASE and ROLLBACK TO, as SQLite's OP_Savepoint.
+  Status savepoint_statement(const sql::Statement& st);
   // Bumped when a PRAGMA that sets a flag runs: SQLite's OP_Expire, after
   // which every flag PRAGMA prepared before is prepared again (read anew,
   // set anew) when it next runs.

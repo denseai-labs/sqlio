@@ -239,7 +239,19 @@ void Transaction::hold(const VersionedTable& table) {
   use_table(table);
 }
 
-void Transaction::discard_writes(VersionedTable& table) { writes_.erase(&table); }
+void Transaction::discard_writes(VersionedTable& table) {
+  if (!savepoints_.empty()) {  // a savepoint may bring the table's writes back
+    Journaled dropped{Undo{&table, std::string(), false, std::nullopt, false}, true, nullptr, nullptr};
+    const auto writes = writes_.find(&table);
+    if (writes != writes_.end()) dropped.table_writes = std::make_unique<StagedWrites>(writes->second);
+    const auto inserts = inserts_.find(&table);
+    if (inserts != inserts_.end()) {
+      dropped.table_inserts = std::make_unique<std::set<std::string, std::less<>>>(inserts->second);
+    }
+    journal_.push_back(std::move(dropped));
+  }
+  writes_.erase(&table);
+}
 
 void Transaction::begin_statement() {
   check_active();
@@ -275,7 +287,7 @@ std::int64_t Transaction::largest_inserted_rowid(VersionedTable* table) const no
 }
 
 void Transaction::remember(VersionedTable& table, const std::string& key) {
-  if (!in_statement_) return;
+  if (!in_statement_ && savepoints_.empty()) return;
   Undo undo{&table, key, false, std::nullopt, inserted(&table, key)};
   const StagedWrites* own = own_writes(&table);
   const std::optional<std::string>* staged = own == nullptr ? nullptr : own->find(key);
@@ -283,7 +295,12 @@ void Transaction::remember(VersionedTable& table, const std::string& key) {
     undo.was_staged = true;
     undo.old = *staged;
   }
-  undo_.push_back(std::move(undo));
+  // The journal first: an entry for a write that then does not happen puts
+  // back what is already there. Writes a statement's rollback takes back
+  // are not journaled again: putting back each journaled value, newest
+  // first, still ends at what the mark found.
+  if (!savepoints_.empty()) journal_.push_back(Journaled{undo, false, nullptr, nullptr});
+  if (in_statement_) undo_.push_back(std::move(undo));
 }
 
 void Transaction::rollback_statement() {
@@ -304,23 +321,69 @@ void Transaction::rollback_statement() {
   }
 }
 
-void Transaction::undo_statement() {
-  for (auto it = undo_.rbegin(); it != undo_.rend(); ++it) {
-    StagedWrites& writes = writes_for(*it->table);
-    if (!it->was_staged) {
-      writes.forget(it->key);
-    } else if (it->old.has_value()) {
-      writes.put(it->key, *it->old);
-    } else {
-      writes.erase(it->key);
+std::size_t Transaction::savepoint() {
+  check_active();
+  SQLIO_CHECK(!in_statement_, "a savepoint is not taken inside a statement");
+  savepoints_.push_back(SavepointMark{journal_.size(), inserted_rowids_});
+  return savepoints_.size() - 1;
+}
+
+void Transaction::rollback_to(std::size_t savepoint) {
+  check_active();
+  SQLIO_CHECK(!in_statement_ && savepoint < savepoints_.size(), "no such savepoint");
+  const SavepointMark& mark = savepoints_[savepoint];
+  try {
+    // Newest first; a table written only since the mark keeps an empty
+    // entry, which counts as none.
+    while (journal_.size() > mark.journal) {
+      const Journaled& last = journal_.back();
+      if (last.dropped) {
+        if (last.table_writes) writes_[last.undo.table] = *last.table_writes;
+        if (last.table_inserts) inserts_[last.undo.table] = *last.table_inserts;
+      } else {
+        apply_undo(last.undo);
+      }
+      journal_.pop_back();
     }
-    std::set<std::string, std::less<>>& inserted_keys = inserts_for(*it->table);
-    if (it->was_inserted) {
-      inserted_keys.insert(it->key);
-    } else {
-      inserted_keys.erase(it->key);
-    }
+    inserted_rowids_ = mark.inserted_rowids;
+  } catch (...) {
+    // Out of memory half way: what is left must never commit, as after a
+    // failed rollback_statement. The marks stay, so that the session's
+    // savepoints still name them.
+    broken_ = true;
+    throw;
   }
+  savepoints_.resize(savepoint + 1);
+  // Open cursors re-read past what they returned, in the restored state
+  // (SQLite re-seeks its cursors: sqlite3BtreeTripAllCursors).
+  for (Cursor* cursor : cursors_) ++cursor->rollbacks_;
+}
+
+void Transaction::release(std::size_t savepoint) noexcept {
+  if (savepoint >= savepoints_.size()) return;
+  savepoints_.resize(savepoint);
+  if (savepoints_.empty()) journal_.clear();  // nothing can be rolled back to any more
+}
+
+void Transaction::apply_undo(const Undo& undo) {
+  StagedWrites& writes = writes_for(*undo.table);
+  if (!undo.was_staged) {
+    writes.forget(undo.key);
+  } else if (undo.old.has_value()) {
+    writes.put(undo.key, *undo.old);
+  } else {
+    writes.erase(undo.key);
+  }
+  std::set<std::string, std::less<>>& inserted_keys = inserts_for(*undo.table);
+  if (undo.was_inserted) {
+    inserted_keys.insert(undo.key);
+  } else {
+    inserted_keys.erase(undo.key);
+  }
+}
+
+void Transaction::undo_statement() {
+  for (auto it = undo_.rbegin(); it != undo_.rend(); ++it) apply_undo(*it);
   undo_.clear();
   in_statement_ = false;
 }
@@ -1142,7 +1205,7 @@ void Cursor::advance(const VersionedTable::ScanBatch& batch) {
 }
 
 void Cursor::restart(KeyRange range) {
-  if (state_ != State::kDetached) return;
+  if (state_ != State::kDetached && state_ != State::kAttached) return;
   remaining_ = std::move(range);
   drained_ = false;
 }

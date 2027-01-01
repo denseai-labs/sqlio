@@ -17,7 +17,8 @@
 **   then fails with SQLIO_BUSY_SNAPSHOT; it never fails having
 **   changed anything.
 ** - sqlio_txn_state reports SQLIO_TXN_READ from BEGIN on (the
-**   snapshot is taken then) and SQLIO_TXN_WRITE from BEGIN IMMEDIATE.
+**   snapshot is taken then), also from a SAVEPOINT that begins a
+**   transaction, and SQLIO_TXN_WRITE from BEGIN IMMEDIATE.
 ** - A connection is used by one thread at a time: a call that enters
 **   while another thread is inside a call on the same connection (or one
 **   of its statements) returns SQLIO_MISUSE and changes nothing.

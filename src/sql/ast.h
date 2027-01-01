@@ -233,6 +233,9 @@ enum class StatementKind : std::uint8_t {
   kDelete,
   kCreateIndex,
   kPragma,
+  kSavepoint,   // SAVEPOINT nm (M6-6)
+  kRelease,     // RELEASE [SAVEPOINT] nm
+  kRollbackTo,  // ROLLBACK [TRANSACTION [nm]] TO [SAVEPOINT] nm
 };
 
 // PRAGMA [schema.]name [= value | (value)] (M6-3; sqlite3Pragma): the
@@ -257,6 +260,7 @@ struct Statement {
   Update update;
   Delete del;
   Pragma pragma;
+  std::string savepoint;  // the savepoint's name, dequoted (kSavepoint, kRelease, kRollbackTo)
   std::vector<Expr> exprs;        // every expression node of the statement
   std::int32_t parameter_count = 0;  // the highest parameter number used
   // The name of each parameter number (index number - 1), as SQLite keeps

@@ -132,6 +132,25 @@ class Transaction {
   void end_statement() noexcept;
   void rollback_statement();
 
+  // Savepoints (roadmap M6-6; SAVEPOINT, RELEASE, ROLLBACK TO): savepoint()
+  // marks the write set as it is now and returns the mark's number, from 0;
+  // rollback_to(n) puts the write set back as mark n found it (the rows, the
+  // catalog's entries, so DDL too, the keys inserted and the largest row
+  // ids), forgets the newer marks and keeps n; release(n) forgets n and the
+  // newer ones, keeping the writes. While a mark is open, each write
+  // journals what it replaced (as a statement's undo does), and DROP TABLE
+  // the table's whole entry, so rollback_to costs the writes made since the
+  // mark, not the write set. Reads recorded since stay recorded (ADR-0011
+  // "Savepoints": stricter than needed, never wrong); row ids allocated are
+  // not given back. Open cursors re-read past what they returned
+  // (Cursor::rollbacks). Not inside a statement. If memory runs out in
+  // rollback_to, the exception propagates and the transaction can no longer
+  // commit (as after a failed rollback_statement); its marks stay.
+  std::size_t savepoint();
+  void rollback_to(std::size_t savepoint);
+  void release(std::size_t savepoint) noexcept;
+  std::size_t savepoints() const noexcept { return savepoints_.size(); }
+
   // Inserts with the next implicit row id from the table's counter (keys are
   // encode_rowid(id)); ids already live are skipped. Returns the id. Once
   // the counter is exhausted (INT64_MAX taken), `random_when_full` (a table
@@ -259,6 +278,25 @@ class Transaction {
   bool in_statement_ = false;
   std::vector<Undo> undo_;
   bool broken_ = false;  // a statement's rollback failed: commit refuses
+  // Savepoints: each mark's place in the journal and the largest row ids
+  // then (a small map per table), oldest first; the journal holds what each
+  // write since the oldest mark replaced, oldest first.
+  struct SavepointMark {
+    std::size_t journal = 0;
+    std::map<VersionedTable*, std::int64_t, TableOrder> inserted_rowids;
+  };
+  struct Journaled {
+    Undo undo;
+    // DROP TABLE (discard_writes): the table's whole entry, put back as a
+    // piece (either may be absent); `undo.key` is unused then.
+    bool dropped = false;
+    std::unique_ptr<StagedWrites> table_writes;
+    std::unique_ptr<std::set<std::string, std::less<>>> table_inserts;
+  };
+  std::vector<SavepointMark> savepoints_;
+  std::vector<Journaled> journal_;
+  // Puts back what `undo` recorded (undo_statement's step).
+  void apply_undo(const Undo& undo);
   void undo_statement();
   // Remembers `key`'s staged state before a write changes it, in a statement.
   void remember(VersionedTable& table, const std::string& key);
@@ -325,12 +363,15 @@ class Cursor {
   Result<VersionedTable::ScanBatch> next(std::size_t max_rows);
 
   bool exhausted() const noexcept { return state_ == State::kExhausted || drained_; }
-  // How many rollbacks that kept reads it has been through (0 or 1): rows a
-  // reader buffered before one may hold the transaction's own writes, so it
-  // drops them and restarts the cursor after the last row it returned (M5-6).
+  // How many rollbacks that kept reads it has been through: a ROLLBACK
+  // (once, M5-6) or a ROLLBACK TO of its transaction (M6-6). Rows a reader
+  // buffered before one may hold writes taken back, so it drops them and
+  // restarts the cursor after the last row it returned.
   std::uint64_t rollbacks() const noexcept { return rollbacks_; }
   // After such a rollback: read `range` (the unread rest, as the reader
-  // knows it) from the snapshot. Nothing in any other state.
+  // knows it): from the snapshot after a ROLLBACK, through the transaction
+  // (its own writes as they are now) after a ROLLBACK TO. Nothing in any
+  // other state.
   void restart(KeyRange range);
   // Releases the registration; harmless when repeated.
   void close() noexcept;

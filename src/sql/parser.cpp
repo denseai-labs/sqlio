@@ -1115,11 +1115,22 @@ class Parser {
         advance();
         st_->kind = StatementKind::kRollback;
         transaction_name();
-        if (at(Tk::kTo)) unsupported("SAVEPOINT, RELEASE and ROLLBACK TO are not supported");
+        if (accept(Tk::kTo)) {  // ROLLBACK trans_opt TO savepoint_opt nm
+          st_->kind = StatementKind::kRollbackTo;
+          accept(Tk::kSavepoint);
+          name(&st_->savepoint);
+        }
         return;
       case Tk::kSavepoint:
-      case Tk::kRelease:
-        unsupported("SAVEPOINT, RELEASE and ROLLBACK TO are not supported");
+        advance();
+        st_->kind = StatementKind::kSavepoint;
+        name(&st_->savepoint);
+        return;
+      case Tk::kRelease:  // RELEASE savepoint_opt nm
+        advance();
+        st_->kind = StatementKind::kRelease;
+        accept(Tk::kSavepoint);
+        name(&st_->savepoint);
         return;
       case Tk::kCreate:
         advance();

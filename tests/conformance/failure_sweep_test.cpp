@@ -353,6 +353,56 @@ TEST(FailureSweepTest, OutOfMemoryAtEveryAllocationOfASharedMemoryOpen) {
   }
 }
 
+// Savepoints (M6-6): out of memory at any allocation of a SAVEPOINT or a
+// ROLLBACK TO leaves the connection usable: the savepoints still answer
+// (no abort), and the transaction either commits what it should or, when
+// taking writes back failed, refuses to commit and rolls back whole.
+TEST(FailureSweepTest, OutOfMemoryAtEveryAllocationOfSavepoints) {
+  if (kIteratorDebugging) GTEST_SKIP() << "MSVC iterator debugging allocates in noexcept constructors";
+  for (const char* const failing : {"SAVEPOINT b", "ROLLBACK TO a", "RELEASE a"}) {
+    for (std::uint64_t n = 1;; ++n) {
+      SCOPED_TRACE(failing);
+      SCOPED_TRACE(n);
+      sqlio_db* db = nullptr;
+      ASSERT_EQ(sqlio_open_v2(":memory:", &db, SQLIO_OPEN_READWRITE | SQLIO_OPEN_CREATE, nullptr), SQLIO_OK);
+      for (const char* sql : {"CREATE TABLE t(a INTEGER PRIMARY KEY, b)", "BEGIN", "INSERT INTO t VALUES (1, 'kept')",
+                              "SAVEPOINT a", "INSERT INTO t VALUES (2, 'taken back')",
+                              "UPDATE t SET b = 'changed' WHERE a = 1"}) {
+        ASSERT_EQ(capi_run(db, sql), SQLIO_DONE) << sql;
+      }
+      int rc = SQLIO_OK;
+      bool reached = false;
+      {
+        AllocationFailure failure(n);
+        rc = capi_run(db, failing);
+        reached = failure.reached();
+      }
+      // The savepoints still answer, whatever happened.
+      const int again = capi_run(db, "ROLLBACK TO a");
+      EXPECT_TRUE(again == SQLIO_DONE || again == SQLIO_ERROR || again == SQLIO_NOMEM) << again;
+      const int commit = capi_run(db, "COMMIT");
+      if (commit != SQLIO_DONE) {
+        EXPECT_TRUE(reached) << "only a failure may stop the commit: " << rc << " " << commit;
+        (void)capi_run(db, "ROLLBACK");
+      }
+      // Committed: the row written before the savepoint as it was, after a
+      // ROLLBACK TO that worked; everything, once RELEASE removed the savepoint.
+      sqlio_stmt* s = nullptr;
+      ASSERT_EQ(sqlio_prepare_v2(db, "SELECT a, b FROM t", -1, &s, nullptr), SQLIO_OK);
+      std::string rows;
+      while (sqlio_step(s) == SQLIO_ROW) {
+        rows += std::to_string(sqlio_column_int64(s, 0)) + ":" +
+                reinterpret_cast<const char*>(sqlio_column_text(s, 1)) + ";";
+      }
+      sqlio_finalize(s);
+      const std::string expected = again == SQLIO_DONE ? "1:kept;" : "1:changed;2:taken back;";
+      EXPECT_TRUE(rows == expected || (commit != SQLIO_DONE && rows.empty())) << rows << " after " << again;
+      sqlio_close(db);
+      if (!reached) break;
+    }
+  }
+}
+
 TEST(FailureSweepTest, OutOfMemoryAtEveryAllocationOfACommit) {
   if (kIteratorDebugging) GTEST_SKIP() << "MSVC iterator debugging allocates in noexcept constructors";
   TempDir dir;

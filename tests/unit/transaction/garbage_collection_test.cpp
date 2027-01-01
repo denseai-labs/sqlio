@@ -570,6 +570,7 @@ TEST(GarbageCollectionTest, ExpiryUnderLoadNeverReturnsWrongRows) {
   std::atomic<int> errors{0};
   std::atomic<int> too_old{0};
   std::atomic<int> consistent_reads{0};
+  std::atomic<int> consistent_under_load{0};  // while the writers and the collector ran
   std::atomic<int> writers_expired{0};
   std::vector<std::thread> writers;
   for (int w = 0; w < kWriters; ++w) {
@@ -615,7 +616,18 @@ TEST(GarbageCollectionTest, ExpiryUnderLoadNeverReturnsWrongRows) {
     while (!stop.load()) (void)manager.collect_garbage({&table}, limits, 2);
   });
   std::thread reader([&] {  // fast and slow readers: the total at each snapshot is 0
-    for (unsigned round = 0; !stop.load(); ++round) {
+    // Under a loaded machine every round may expire while the writers run;
+    // once they stop, rounds go on until one reads consistently (for at most
+    // a minute from then), so that the check below does not depend on
+    // scheduling. The rounds consistent under load are counted apart.
+    std::optional<std::chrono::steady_clock::time_point> stopped_at;
+    for (unsigned round = 0;; ++round) {
+      const bool under_load = !stop.load();
+      if (!under_load) {
+        const auto now = std::chrono::steady_clock::now();
+        if (!stopped_at) stopped_at = now;
+        if (consistent_reads.load() > 0 || now - *stopped_at > std::chrono::seconds(60)) break;
+      }
       const bool slow = round % 2 == 1;
       auto txn = manager.begin();
       int total = 0;
@@ -636,6 +648,7 @@ TEST(GarbageCollectionTest, ExpiryUnderLoadNeverReturnsWrongRows) {
       } else {
         if (total != 0) ++errors;
         ++consistent_reads;
+        if (under_load) ++consistent_under_load;
       }
       manager.rollback(*txn);
     }
@@ -648,8 +661,8 @@ TEST(GarbageCollectionTest, ExpiryUnderLoadNeverReturnsWrongRows) {
   EXPECT_GT(consistent_reads.load(), 0);
   // How often readers expire depends on scheduling; it is printed, not
   // asserted, so the test cannot fail on a fast or slow machine.
-  std::printf("[ expiry ] reader snapshots expired %d, consistent %d; writers expired %d\n",
-              too_old.load(), consistent_reads.load(), writers_expired.load());
+  std::printf("[ expiry ] reader snapshots expired %d, consistent %d (%d under load); writers expired %d\n",
+              too_old.load(), consistent_reads.load(), consistent_under_load.load(), writers_expired.load());
 
   int total = 0;
   for (int i = 0; i < kKeys; ++i) total += std::stoi(read_committed(manager, table, key(i)));
