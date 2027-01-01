@@ -284,6 +284,8 @@ Beyond the gate, M3 also brought the race audit (M3-13: nine races fixed, each w
 
 2027-01-01: starting M6-4, the owner moved the PRIMARY KEY that is not the rowid from M6-4 to M6-5, since it needs a unique index (roadmap rows updated).
 
+2027-01-02: reviewing M6-5b, the owner decided that DDL racing a writer must not surprise a client that uses sqlio as it uses SQLite with Django: a commit that fails because a later commit dropped a table or an index it wrote is to be a retryable conflict (`SQLITE_BUSY_SNAPSHOT`), not `SQLITE_ABORT`. This is a separate task for the future, M6-5d (roadmap), its place in the queue to be decided; until then spec §9 documents the difference.
+
 2027-01-01: the owner split M6-5 in three, merged one after another: M6-5a (indexes kept in step and UNIQUE, the tables with indexes of SQLite's files written), M6-5b (index DDL), M6-5c (the planner's index access paths).
 
 ## Waivers
