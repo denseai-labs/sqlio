@@ -16,7 +16,6 @@ namespace sqlio {
 namespace {
 
 constexpr Status kNoSuchTable(StatusCode::kNotFound, "no such table");
-constexpr Status kIndexedTable(StatusCode::kUnsupported, "a table with indexes is read, not written, before M6-5");
 constexpr Status kNoSequenceTable(StatusCode::kUnsupported, "an AUTOINCREMENT table without sqlite_sequence");
 constexpr Status kSequenceTable(StatusCode::kUnsupported,
                                 "sqlite_sequence is kept by sqlio, not opened as a table");
@@ -83,15 +82,17 @@ Result<std::unique_ptr<BtreeTableBase>> BtreeTableBase::open(Pager& pager, const
   if (table == nullptr) return kNoSuchTable;
   // Commits of AUTOINCREMENT tables write it under their own latches.
   if (table == sequence) return kSequenceTable;
-  // A table with indexes is read (its rows are all in its own tree) but
-  // not written: until M6-5 nothing keeps its indexes in step (M6-6c).
-  const Result<TableDefinition> definition = table_definition(pager, table->name);
-  const bool indexed = definition.ok() && !definition.value().indexes.empty();
+  // Its indexes, which the engine keeps in step (M6-5a): each is a table of
+  // its own (open_index_table). Definitions sqlio cannot match make the
+  // file read-only (table_is_writable), and the table is read only then.
+  Result<TableDefinition> definition = table_definition(pager, table->name);
 
   std::unique_ptr<BtreeTableBase> base(new BtreeTableBase(pager, static_cast<PageNumber>(table->root_page)));
   base->name_ = table->name;
-  base->indexed_ = indexed;
-  base->writable_ = !indexed && btree::table_is_writable(pager, table->name).ok();
+  if (definition.ok()) base->definition_ = std::move(definition).value();
+  // Written only with every index known (a definition that failed to read
+  // would leave them out of step).
+  base->writable_ = base->definition_.has_value() && btree::table_is_writable(pager, table->name).ok();
   base->autoincrement_ = upper(table->sql).find("AUTOINCREMENT") != std::string::npos;
   const Result<std::optional<std::int64_t>> largest = btree::max_rowid(pager, base->root_);
   if (!largest.ok()) return largest.status();
@@ -202,10 +203,8 @@ Status BtreeTableBase::begin_commit() {
   return Status::Ok();
 }
 
-Status BtreeTableBase::write_refusal() const { return indexed_ ? kIndexedTable : Status::Ok(); }
-
 Status BtreeTableBase::apply(const StagedWrites& writes) {
-  if (!writable_) return indexed_ ? kIndexedTable : kReadOnlyTable;
+  if (!writable_) return kReadOnlyTable;
   if (root_ == 0) return Status(StatusCode::kMisuse, "a created table's commit gave it no root page");
   applied_ = true;
   for (const auto& write : writes) {

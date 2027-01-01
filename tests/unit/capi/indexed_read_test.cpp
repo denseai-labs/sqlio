@@ -1,8 +1,7 @@
 // The tables with indexes of files SQLite wrote (roadmap M6-6c): read as
-// SQLite reads them, from their own b-tree, and not written (INSERT,
-// UPDATE, DELETE and DROP TABLE refused) until M6-5 keeps their indexes in
-// step. The file's other tables are written as before, and SQLite finds
-// the file and the indexes intact afterwards.
+// SQLite reads them, from their own b-tree; written since M6-5a, which
+// keeps their indexes in step (index_write_test.cpp), DROP TABLE refused
+// until M6-5b. SQLite finds the file and the indexes intact afterwards.
 
 #include "sqlio/sqlio.h"
 
@@ -112,7 +111,7 @@ TEST(IndexedReadTest, TheTablesWithIndexesOfASqliteFileReadAsInSqlite) {
   }
 }
 
-TEST(IndexedReadTest, TheyAreNotWrittenAndTheFileStaysIntact) {
+TEST(IndexedReadTest, OnlyTheirDropWaitsAndTheFileStaysIntact) {
   TempDir dir;
   const std::string path = dir.file("indexed.db");
   write_file(path);
@@ -123,29 +122,18 @@ TEST(IndexedReadTest, TheyAreNotWrittenAndTheFileStaysIntact) {
   }
   sqlio_db* db = nullptr;
   ASSERT_EQ(sqlio_open_v2(path.c_str(), &db, SQLIO_OPEN_READWRITE, nullptr), SQLIO_OK);
-  const char* const refused[] = {
-      "INSERT INTO t1(b, c) VALUES ('new', 'cnew')",
-      "UPDATE t1 SET d = 0 WHERE a = 1",
-      "DELETE FROM t1 WHERE a = 2",
-      "DELETE FROM t2",
-      "INSERT INTO t3 VALUES ('other', 1)",
-      "INSERT INTO t3 VALUES ('a', 1), ('b', 2)",
-      "INSERT INTO t1(b, c) SELECT b, a FROM plain",
-      "DROP TABLE t1",
-      "DROP TABLE IF EXISTS t3",
-  };
-  for (const char* sql : refused) {
+  // DROP TABLE of a table with indexes waits for M6-5b; its writes run
+  // since M6-5a (index_write_test.cpp compares them with SQLite's).
+  for (const char* sql : {"DROP TABLE t1", "DROP TABLE IF EXISTS t3"}) {
     SCOPED_TRACE(sql);
     std::string message;
     EXPECT_EQ(run(db, sql, &message), SQLIO_ERROR);
-    EXPECT_NE(message.find("M6-5"), std::string::npos) << message;
+    EXPECT_NE(message.find("M6-5b"), std::string::npos) << message;
   }
-  // In a transaction, the refused statement fails alone; the plain
-  // table's writes commit.
+  // In a transaction, the refused statement fails alone; the other writes commit.
   ASSERT_EQ(run(db, "BEGIN"), SQLIO_DONE);
   ASSERT_EQ(run(db, "INSERT INTO plain VALUES (2, 'q')"), SQLIO_DONE);
-  EXPECT_EQ(run(db, "UPDATE t1 SET b = 'x'"), SQLIO_ERROR);
-  EXPECT_EQ(run(db, "DELETE FROM t3 WHERE rowid = 1"), SQLIO_ERROR);
+  EXPECT_EQ(run(db, "DROP TABLE t3"), SQLIO_ERROR);
   ASSERT_EQ(run(db, "INSERT INTO plain SELECT a + 100, b FROM t1 WHERE a < 10"), SQLIO_DONE);
   ASSERT_EQ(run(db, "COMMIT"), SQLIO_DONE);
   ASSERT_EQ(run(db, "DELETE FROM plain WHERE a = 1"), SQLIO_DONE);

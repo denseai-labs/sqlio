@@ -89,9 +89,9 @@ const Case kCases[] = {
      "CREATE TABLE t(a INTEGER PRIMARY KEY, b); CREATE INDEX t_b ON t(b); CREATE TABLE u(a, b UNIQUE);"
      "CREATE TABLE plain(a)",
      true,
-     // Read, not written, until M6-5 (M6-6c); the file stays writable.
-     {{"t", "read-only"}, {"u", "read-only"}, {"plain", "writable"}},
-     {{"t", "M6-5 (indexes)"}, {"u", "M6-5 (indexes)"}}},
+     // Written, their indexes with them, since M6-5a; not dropped until M6-5b.
+     {{"t", "limited"}, {"u", "limited"}, {"plain", "writable"}},
+     {{"t", "M6-5b (index DDL)"}, {"u", "M6-5b (index DDL)"}}},
     {"constraints",  // written since M6-4
      "CREATE TABLE t(a, b NOT NULL DEFAULT 0); CREATE TABLE c(a CHECK (a > 0), CONSTRAINT k CHECK (a < 9))", true,
      {{"t", "writable"}, {"c", "writable"}}, {{"t", ""}, {"c", ""}}},
@@ -129,8 +129,8 @@ const Case kCases[] = {
     {"a view", "CREATE TABLE t(a); CREATE VIEW v AS SELECT a FROM t", false,
      {{"t", "read-only"}, {"v", "unreadable"}}, {{"v", "M6.5 (views, triggers)"}, {"t", "the file's row says what"}}},
     {"a view and a plain index", "CREATE TABLE t(a); CREATE INDEX i ON t(a); CREATE VIEW v AS SELECT a FROM t", false,
-     // A table with an index sqlio can match is read, not written (M6-6c).
-     {{"t", "read-only"}, {"v", "unreadable"}}, {{"t", "M6-5 (indexes)"}}},
+     // The view keeps the whole file from being written.
+     {{"t", "read-only"}, {"v", "unreadable"}}, {{"t", "the file's row says what"}}},
     {"a trigger and a view (every blocker listed)",
      "CREATE TABLE t(a); CREATE TABLE log(a); CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log VALUES (new.a); END;"
      "CREATE VIEW v2 AS SELECT a FROM log",
@@ -172,9 +172,9 @@ const Case kCases[] = {
      "PRAGMA encoding = 'UTF-16le'; PRAGMA auto_vacuum = FULL; CREATE TABLE t(a); CREATE INDEX i ON t(a)", false,
      {{"t", "unreadable"}},
      {{"main", "not planned yet (file format, ADR-0007)"},
-      {"t", "M6-5 (indexes); not planned yet (file format, ADR-0007)"}}},
+      {"t", "not planned yet (file format, ADR-0007)"}}},
     {"ANALYZE", "CREATE TABLE t(a); INSERT INTO t VALUES (1); CREATE INDEX i ON t(a); ANALYZE", true,
-     {{"t", "read-only"}, {"sqlite_stat1", "unreadable"}}, {{"sqlite_stat1", "not planned yet (ANALYZE)"}}},
+     {{"t", "limited"}, {"sqlite_stat1", "unreadable"}}, {{"sqlite_stat1", "not planned yet (ANALYZE)"}}},
 };
 
 TEST(CompatibilityCheckTest, TheReportMatchesWhatStatementsDo) {
@@ -222,7 +222,12 @@ TEST(CompatibilityCheckTest, TheReportMatchesWhatStatementsDo) {
       EXPECT_EQ(selected, r.access != "unreadable") << r.reason;
       ASSERT_EQ(run(db, "BEGIN"), SQLIO_DONE);
       const int inserted = run(db, "INSERT INTO " + quoted(r.name) + " DEFAULT VALUES");
-      EXPECT_EQ(wrote(inserted), r.access == "writable") << r.reason << " (" << inserted << ")";
+      // A limit that refuses an INSERT (foreign keys, a DEFAULT); not one
+      // that refuses only DROP TABLE.
+      const bool insert_limited = r.reason.find("foreign key") != std::string::npos ||
+                                  r.reason.find("whose DEFAULT") != std::string::npos;
+      EXPECT_EQ(wrote(inserted), r.access == "writable" || (r.access == "limited" && !insert_limited))
+          << r.reason << " (" << inserted << ")";
       ASSERT_EQ(run(db, "ROLLBACK"), SQLIO_DONE);
     }
     // What a limited table still does, and a read-only one does not.

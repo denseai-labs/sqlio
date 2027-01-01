@@ -360,6 +360,7 @@ Result<TableDefinition> table_definition(Pager& pager, const std::string& name) 
       if (n > t.automatic_indexes.size() || !automatic_numbers.insert(n).second) return kUnmatched;
       index.name = e.name;
       index.unique = true;
+      index.primary = t.automatic_indexes[n - 1].primary;
       if (!to_index(t.automatic_indexes[n - 1].parts, table, &index)) return kUnmatched;
       ++automatic_seen;
     } else {

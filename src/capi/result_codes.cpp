@@ -17,6 +17,7 @@ int extended_code(const Status& status) noexcept {
       if (status.detail() == StatusDetail::kRowid) return SQLIO_CONSTRAINT_ROWID;
       if (status.detail() == StatusDetail::kNotNull) return SQLIO_CONSTRAINT_NOTNULL;
       if (status.detail() == StatusDetail::kCheck) return SQLIO_CONSTRAINT_CHECK;
+      if (status.detail() == StatusDetail::kUnique) return SQLIO_CONSTRAINT_UNIQUE;
       return SQLIO_CONSTRAINT;
     case StatusCode::kMismatch: return SQLIO_MISMATCH;
     case StatusCode::kError:

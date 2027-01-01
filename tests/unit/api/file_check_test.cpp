@@ -24,8 +24,7 @@ TEST(FileCheckLiftedByTest, NamesInAReasonDoNotChangeItsTask) {
 }
 
 TEST(FileCheckLiftedByTest, EachKindOfReasonHasItsTask) {
-  EXPECT_EQ(lifted_by("a table with indexes is read, not written, before M6-5"), "M6-5 (indexes)");
-  EXPECT_EQ(lifted_by("a table with indexes is not dropped before M6-5"), "M6-5 (indexes)");
+  EXPECT_EQ(lifted_by("a table with indexes is not dropped before M6-5b"), "M6-5b (index DDL)");
   EXPECT_EQ(lifted_by("CREATE VIRTUAL TABLE is not supported"), "not planned (virtual tables: ADR-0008)");
   EXPECT_EQ(lifted_by("virtual table vt"), "not planned (virtual tables: ADR-0008)");
   EXPECT_EQ(lifted_by("TEMP tables are not supported"), "not planned yet (ADR-0013: by census)");

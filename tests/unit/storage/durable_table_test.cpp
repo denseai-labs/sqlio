@@ -510,40 +510,18 @@ TEST(DurableTableTest, WhatCannotBeWrittenIsRefused) {
   OsVfs vfs;
   {
     Storage s = test_support::open_or_throw(vfs, path);
-    // A table with indexes is read, and its writes are refused at commit
-    // too (the binder refuses them first): nothing keeps its indexes in
-    // step before M6-5 (M6-6c).
+    // A table with indexes is written (M6-5a): its base knows its indexes,
+    // each a table of its own that the engine keeps in step.
     std::unique_ptr<VersionedTable> indexed = open_durable_table(*s.pager, "indexed").value();
-    ASSERT_NE(indexed->base(), nullptr);
-    EXPECT_EQ(indexed->base()->write_refusal().code(), StatusCode::kUnsupported);
-    {
-      TransactionManager manager;
-      auto r = manager.begin();
-      EXPECT_EQ(get_text(*r, *indexed, 1), "i");
-      auto w = manager.begin();
-      w->put(*indexed, key(2), record("j"));
-      const Status refused = manager.commit(*w);
-      EXPECT_EQ(refused.code(), StatusCode::kUnsupported);
-      EXPECT_NE(refused.to_string().find("M6-5"), std::string::npos) << refused.to_string();
-      auto d = manager.begin();
-      d->erase(*indexed, key(1));
-      EXPECT_EQ(manager.commit(*d).code(), StatusCode::kUnsupported);
-      // A commit writing it and a plain table is refused whole; the next
-      // commit of the plain table goes through.
-      std::unique_ptr<VersionedTable> plain = open_durable_table(*s.pager, "plain").value();
-      auto both = manager.begin();
-      both->put(*plain, key(5), record("both"));
-      both->put(*indexed, key(5), record("both"));
-      EXPECT_EQ(manager.commit(*both).code(), StatusCode::kUnsupported);
-      EXPECT_FALSE(s.pager->has_changes());
-      auto after = manager.begin();
-      EXPECT_EQ(get_text(*after, *plain, 5), "<none>");
-      after->put(*plain, key(6), record("after"));
-      require_ok(manager.commit(*after), "a plain commit after the refused one");
-      auto check = manager.begin();
-      EXPECT_EQ(get_text(*check, *plain, 6), "after");
-      EXPECT_EQ(get_text(*check, *indexed, 5), "<none>");
-    }
+    const auto* base = dynamic_cast<const BtreeTableBase*>(indexed->base());
+    ASSERT_NE(base, nullptr);
+    EXPECT_TRUE(base->write_refusal().ok());
+    EXPECT_TRUE(base->writable());
+    ASSERT_TRUE(base->definition().has_value());
+    ASSERT_EQ(base->definition()->indexes.size(), 1u);
+    EXPECT_EQ(base->definition()->indexes[0].name, "sqlite_autoindex_indexed_1");
+    EXPECT_TRUE(base->definition()->indexes[0].unique);
+    EXPECT_FALSE(base->definition()->indexes[0].primary);
     EXPECT_EQ(open_durable_table(*s.pager, "nope").status().code(), StatusCode::kNotFound);
     std::unique_ptr<VersionedTable> plain = open_durable_table(*s.pager, "plain").value();
     TransactionManager manager;

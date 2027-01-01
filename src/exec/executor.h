@@ -63,6 +63,11 @@ inline constexpr Status kRowidConflict(StatusCode::kConstraint, StatusDetail::kR
 // constraint; these are fixed (NFR-SEC-03) until M6.6-1.
 inline constexpr Status kNotNullFailed(StatusCode::kConstraint, StatusDetail::kNotNull, "NOT NULL constraint failed");
 inline constexpr Status kCheckFailed(StatusCode::kConstraint, StatusDetail::kCheck, "CHECK constraint failed");
+// A UNIQUE index's key, or a PRIMARY KEY's that is not the rowid, held by
+// another row (SQLITE_CONSTRAINT_UNIQUE, SQLITE_CONSTRAINT_PRIMARYKEY; M6-5a).
+inline constexpr Status kUniqueConflict(StatusCode::kConstraint, StatusDetail::kUnique, "UNIQUE constraint failed");
+inline constexpr Status kPrimaryKeyIndexConflict(StatusCode::kConstraint, StatusDetail::kPrimaryKey,
+                                                 "UNIQUE constraint failed");
 
 // What a statement works with. The statement, its binding and the
 // parameters must outlive the run (and a Query).

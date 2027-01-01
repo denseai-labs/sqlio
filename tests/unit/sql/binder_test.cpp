@@ -726,9 +726,9 @@ TEST(SqlBinderTest, TablesTheSubsetCannotUseAreUnsupported) {
   ParseResult p;
   const auto code = [&](const std::string& text) { return fixture().ours(text, &p).status().code(); };
   EXPECT_EQ(code("SELECT * FROM ix"), StatusCode::kOk) << "a table with indexes is read (M6-6c)";
-  EXPECT_EQ(code("INSERT INTO ix VALUES (1, 2)"), StatusCode::kUnsupported) << "and not written until M6-5";
-  EXPECT_EQ(code("UPDATE ix SET p = 1"), StatusCode::kUnsupported);
-  EXPECT_EQ(code("DELETE FROM ix"), StatusCode::kUnsupported) << "DELETE too, unlike a table with constraints";
+  EXPECT_EQ(code("INSERT INTO ix VALUES (1, 2)"), StatusCode::kOk) << "and written since M6-5a";
+  EXPECT_EQ(code("UPDATE ix SET p = 1"), StatusCode::kOk);
+  EXPECT_EQ(code("DELETE FROM ix"), StatusCode::kOk);
   EXPECT_EQ(code("INSERT INTO w VALUES (1, 2, 3)"), StatusCode::kOk) << "NOT NULL and CHECK since M6-4";
   EXPECT_EQ(code("UPDATE w SET m = 1"), StatusCode::kOk);
   EXPECT_EQ(code("DELETE FROM w"), StatusCode::kOk);

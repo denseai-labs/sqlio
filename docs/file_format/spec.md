@@ -86,6 +86,25 @@ A database created by sqlio is always read-write for sqlio and a valid database 
 - **Automatic indexes** (`sqlite_autoindex_<table>_<n>`, no SQL text) belong to the table's `UNIQUE` and `PRIMARY KEY` constraints, numbered from 1 in order of appearance (column constraints with their column); an `INTEGER PRIMARY KEY` rowid alias, or a constraint identical to an earlier one, has none. If the automatic indexes in the schema do not match the constraints this way, the table is not written.
 - **Uniqueness:** a `UNIQUE` index refuses a second row with an equal key (by its collations) with `CONSTRAINT`, checked before anything changes; keys with a NULL never conflict.
 
+### 5.1 Index keys as byte strings (M6-5a; ADR-0011)
+
+The engine keeps each index as a versioned table (ADR-0011 "Index entries") whose keys are byte strings: their unsigned bytewise order is exactly the index order above, so the index's entries scan, compare and validate as byte keys while the b-tree keeps SQLite's records (`format/index_key.h`). An entry's key encodes its values one after another, the rowid last, each by class then content:
+
+| Class | Encoding (ascending) |
+|---|---|
+| NULL, and a NaN | `0x05` |
+| zero (INTEGER 0, REAL ±0.0) | `0x11` |
+| positive number | `0x12`, the binary exponent `e + 0x4000` (2 bytes, big-endian), the 64-bit mantissa with its top bit set (8 bytes), so that the value is mantissa × 2^(e − 63); an infinity has exponent `0xFFFF` and mantissa 0 |
+| negative number | `0x10`, then the magnitude's exponent and mantissa complemented |
+| TEXT | `0x20`, the bytes under the collation (BINARY as they are; RTRIM without trailing spaces; NOCASE with A–Z folded to a–z up to the first NUL, after which only the length counts: that NUL as `0x00 0xFF`, then the total length in 8 bytes), each `0x00` as `0x00 0xFF`, ended by `0x00 0x00` |
+| BLOB | `0x30`, the bytes with `0x00` as `0x00 0xFF`, ended by `0x00 0x00` |
+
+- Integers and reals encode alike when equal (2 and 2.0), and exactly otherwise (2^53 + 1 above 2^53), as SQLite compares them.
+- A `DESC` column's bytes are complemented.
+- Every encoding is prefix-free: the key of an entry's leading values is a prefix of the key of every entry with those values and of no other, so the entries of one unique key (the key without the rowid) are one byte range, the range a uniqueness check reads and validates.
+- A key decodes to values that compare equal to the entry's (text as the collation folded it, numbers as INTEGER when integral), which seek the b-tree.
+- Property tests check the order against SQLite's own indexes for every collation and direction, and against `compare_keys` on random multi-column keys (`tests/unit/format/index_key_test.cpp`).
+
 ## 6. Schema table (`sqlite_schema`, root page 1)
 
 - Columns: `type` (`table`, `index`, `view`, `trigger`), `name`, `tbl_name`, `rootpage`, `sql`.

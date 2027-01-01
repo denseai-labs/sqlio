@@ -1,7 +1,7 @@
-"""Files SQLite wrote, through the driver (roadmap M6-6c): the tables with
-indexes are read as the standard sqlite3 module reads them, and not written
-until M6-5; the file's other tables are written, and SQLite finds the file
-intact afterwards."""
+"""Files SQLite wrote, through the driver (roadmap M6-6c, M6-5a): the tables
+with indexes are read as the standard sqlite3 module reads them and written
+as it writes them, their indexes kept in step; SQLite finds the file intact
+afterwards."""
 
 import sqlite3
 
@@ -54,26 +54,45 @@ def test_tables_with_indexes_read_as_sqlite3_reads_them(sqlite_file):
         ours.close()
 
 
-def test_they_are_not_written_and_the_file_stays_intact(sqlite_file):
-    theirs = sqlite3.connect(sqlite_file)
-    before = rows(theirs, READS[0])
-    theirs.close()
+def test_they_are_written_as_sqlite3_writes_them(sqlite_file, tmp_path):
+    # The same writes on a copy through sqlite3 (M6-5a keeps the indexes in
+    # step); DROP TABLE of a table with indexes waits for M6-5b.
+    import shutil
+    copy = tmp_path / "theirs.db"
+    shutil.copy(sqlite_file, copy)
+    writes = [
+        ("INSERT INTO users(id, email, name) VALUES (1000, ?, 'n')", ("x@example.org",)),
+        ("INSERT INTO users(id, email, name) VALUES (1001, ?, 'n')", ("u5@example.org",)),  # UNIQUE email
+        ("UPDATE users SET score = 0 WHERE id % 3 = 0", ()),
+        ("UPDATE users SET email = 'u7@example.org' WHERE id = 8", ()),  # taken
+        ("DELETE FROM tags WHERE user_id = 3", ()),
+        ("INSERT INTO tags(rowid, user_id, tag) VALUES (500, 1, 't1')", ()),  # PRIMARY KEY (user_id, tag) taken
+        ("INSERT INTO tags(rowid, user_id, tag) VALUES (501, 1, 'fresh')", ()),  # rowids given (spec §9)
+    ]
+    outcomes = []
+    for module, path in ((sqlite3, copy), (sqlio, sqlite_file)):
+        con = module.connect(path, isolation_level=None)
+        got = []
+        for sql, args in writes:
+            try:
+                con.execute(sql, args)
+                got.append("ok")
+            except module.IntegrityError as e:
+                got.append(e.sqlite_errorname)
+        if module is sqlio:
+            with pytest.raises(sqlio.Error, match="M6-5b"):
+                con.execute("DROP TABLE users")
+        con.close()
+        outcomes.append(got)
+    assert outcomes[0] == outcomes[1]
+    assert "SQLITE_CONSTRAINT_UNIQUE" in outcomes[1] and "SQLITE_CONSTRAINT_PRIMARYKEY" in outcomes[1]
 
-    con = sqlio.connect(sqlite_file)
-    for sql in ("INSERT INTO users(email) VALUES ('x@example.org')", "UPDATE users SET score = 0",
-                "DELETE FROM tags", "DROP TABLE users"):
-        with pytest.raises(sqlio.Error, match="M6-5"):
-            con.execute(sql)
-    con.rollback()
-    con.execute("INSERT INTO notes(body) SELECT email FROM users WHERE id <= 3")
-    con.commit()
-    con.close()
-
-    theirs = sqlite3.connect(sqlite_file)
+    theirs = sqlite3.connect(copy)
+    ours = sqlite3.connect(sqlite_file)
     try:
-        assert rows(theirs, "PRAGMA integrity_check") == [("ok",)]
-        assert rows(theirs, READS[0]) == before
-        assert rows(theirs, "SELECT body FROM notes ORDER BY id") == [
-            ("u1@example.org",), ("u2@example.org",), ("u3@example.org",)]
+        assert rows(ours, "PRAGMA integrity_check") == [("ok",)]
+        for sql in READS:
+            assert rows(ours, sql) == rows(theirs, sql), sql
     finally:
         theirs.close()
+        ours.close()

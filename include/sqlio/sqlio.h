@@ -56,7 +56,7 @@
 **   it was written but not made durable, so it may or may not survive a
 **   crash (COMMIT_OUTCOME_UNKNOWN);
 ** - SQLIO_CONSTRAINT_PRIMARYKEY, SQLIO_CONSTRAINT_ROWID,
-**   SQLIO_CONSTRAINT_NOTNULL, SQLIO_CONSTRAINT_CHECK;
+**   SQLIO_CONSTRAINT_NOTNULL, SQLIO_CONSTRAINT_CHECK, SQLIO_CONSTRAINT_UNIQUE;
 ** - SQLIO_ERROR_MISSING_COLLSEQ: CREATE TABLE naming a collation there is
 **   none of;
 ** - SQLIO_READONLY: a write on a read-only connection or on a file
@@ -141,6 +141,7 @@ typedef void (*sqlio_destructor_type)(void*);
 #define SQLIO_CONSTRAINT_CHECK (SQLIO_CONSTRAINT | (1 << 8))
 #define SQLIO_CONSTRAINT_NOTNULL (SQLIO_CONSTRAINT | (5 << 8))
 #define SQLIO_CONSTRAINT_PRIMARYKEY (SQLIO_CONSTRAINT | (6 << 8))
+#define SQLIO_CONSTRAINT_UNIQUE (SQLIO_CONSTRAINT | (8 << 8))
 #define SQLIO_CONSTRAINT_ROWID (SQLIO_CONSTRAINT | (10 << 8))
 
 /* sqlio_open_v2 flags: READONLY, READWRITE or READWRITE | CREATE, with

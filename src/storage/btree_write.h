@@ -71,6 +71,16 @@ Result<bool> delete_index_entry(Pager& pager, PageNumber root,
                                 const std::vector<sqlite_format::Value>& entry,
                                 const std::vector<sqlite_format::KeyColumn>& columns);
 
+// Which entry index_entry_near finds, relative to its probe.
+enum class IndexSeek : std::uint8_t { kAtOrAfter, kAfter, kBefore };
+
+// The nearest entry to `probe` (which may be a prefix) in the direction
+// `seek` names (the first >= or >, the last <), or nullopt. An empty
+// probe stands before every entry forward and after every entry in reverse.
+Result<std::optional<std::vector<sqlite_format::Value>>> index_entry_near(
+    Pager& pager, PageNumber root, const std::vector<sqlite_format::Value>& probe,
+    const std::vector<sqlite_format::KeyColumn>& columns, IndexSeek seek);
+
 // The first entry >= `probe` (which may be a prefix), or nullopt.
 Result<std::optional<std::vector<sqlite_format::Value>>> first_index_entry_at_or_after(
     Pager& pager, PageNumber root, const std::vector<sqlite_format::Value>& probe,

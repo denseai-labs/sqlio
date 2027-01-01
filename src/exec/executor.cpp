@@ -5,8 +5,10 @@
 #include "exec/planner.h"
 #include "format/compare.h"
 #include "format/database_header.h"
+#include "format/index_key.h"
 #include "format/sqlite_codec.h"
 #include "sql/value.h"
+#include "storage/index_table.h"
 #include "storage/key_range.h"
 #include "storage/rowid.h"
 
@@ -49,6 +51,7 @@ struct TableRows {
   const sql::BindTable* table = nullptr;
   VersionedTable* rows = nullptr;  // nullptr for sqlite_schema
   std::uint32_t schema_format = 4;
+  std::vector<ResolvedIndex> indexes;  // its indexes (M6-5a), which its writes keep in step
 };
 
 Result<TableRows> open_rows(const Context& c, const sql::BindTable& table) {
@@ -62,6 +65,7 @@ Result<TableRows> open_rows(const Context& c, const sql::BindTable& table) {
       if (r.entry.name != table.name) continue;
       if (r.table == nullptr) return r.table_status;
       t.rows = r.table;
+      t.indexes = r.indexes;
       return t;
     }
   }
@@ -70,6 +74,7 @@ Result<TableRows> open_rows(const Context& c, const sql::BindTable& table) {
   if (!resolved.value()) return kNoRows;
   if (resolved.value()->table == nullptr) return resolved.value()->table_status;
   t.rows = resolved.value()->table;
+  t.indexes = resolved.value()->indexes;
   return t;
 }
 
@@ -637,6 +642,79 @@ class RowConstraints {
   bool reads_rowid_ = false;
 };
 
+// The entry of `index` for a row (its columns with their affinities, the
+// INTEGER PRIMARY KEY's being the rowid): the indexed values, then the rowid.
+std::vector<Value> index_entry(const sql::BindTable& table, const IndexDefinition& index, const Row& row) {
+  std::vector<Value> entry;
+  entry.reserve(index.columns.size() + 1);
+  for (const int column : index.columns) {
+    if (column < 0 || column == table.rowid_alias) {
+      entry.push_back(Value::of_integer(row.rowid));
+    } else {
+      entry.push_back(row.columns[static_cast<std::size_t>(column)]);
+    }
+  }
+  entry.push_back(Value::of_integer(row.rowid));
+  return entry;
+}
+
+bool has_unique_index(const TableRows& t) {
+  for (const ResolvedIndex& index : t.indexes) {
+    if (index.definition.unique) return true;
+  }
+  return false;
+}
+
+// The index entries of a row written (M6-5a; ADR-0011 "Index entries"):
+// `old` the row as it was (nullptr for an INSERT), `row` as it is now
+// (nullptr for a DELETE). An entry whose key does not change is rewritten
+// only if its record does (a NOCASE value changing case); otherwise the old
+// entry goes and the new one comes. A unique index's new entry is checked
+// unless a key column is NULL, which never conflicts, in SQLite's order
+// (sqlite3GenerateConstraintChecks, after the rowid): the table's index
+// list, where each index SQLite creates goes first (sqlite3CreateIndex), so
+// the file's order reversed (explicit indexes, the newest first, then the
+// automatic ones from the last).
+Status write_index_entries(const Context& c, const TableRows& t, const Row* old, const Row* row) {
+  for (auto it = t.indexes.rbegin(); it != t.indexes.rend(); ++it) {
+    const ResolvedIndex& index = *it;
+    const IndexDefinition& def = index.definition;
+    std::string old_key;
+    if (old != nullptr) old_key = index_key_of(def, index_entry(*t.table, def, *old));
+    if (row == nullptr) {
+      c.txn->erase(*index.table, std::move(old_key));
+      continue;
+    }
+    std::vector<Value> entry = index_entry(*t.table, def, *row);
+    std::string key = index_key_of(def, entry);
+    std::string record = sqlite_format::encode_record(entry, t.schema_format);
+    // Each index's entry is made (OP_MakeRecord, SQLITE_LIMIT_LENGTH) before
+    // its check, index by index.
+    if (record.size() > c.max_value_size) return kValueTooBig;
+    if (old != nullptr && key == old_key) {
+      const Result<Lookup> current = c.txn->get(*index.table, key);
+      if (!current.ok()) return current.status();
+      if (!current.value().found || current.value().value != record) c.txn->put(*index.table, std::move(key), std::move(record));
+      continue;
+    }
+    if (old != nullptr) c.txn->erase(*index.table, std::move(old_key));
+    bool null_in_key = false;
+    for (std::size_t i = 0; i < def.columns.size(); ++i) null_in_key = null_in_key || entry[i].type == Value::Type::kNull;
+    if (!def.unique || null_in_key) {
+      c.txn->put(*index.table, std::move(key), std::move(record));
+      continue;
+    }
+    const std::vector<Value> unique_key(entry.begin(), entry.begin() + static_cast<std::ptrdiff_t>(def.columns.size()));
+    std::string prefix = sqlite_format::encode_index_key(unique_key, def.key);
+    std::optional<std::string> end = sqlite_format::prefix_end(prefix);
+    const KeyRange range{std::move(prefix), true, std::move(end)};
+    const Status inserted = c.txn->insert_unique(*index.table, range, std::move(key), std::move(record));
+    if (inserted.code() == StatusCode::kConstraint) return def.primary ? kPrimaryKeyIndexConflict : kUniqueConflict;
+    if (!inserted.ok()) return inserted;
+  }
+  return Status::Ok();
+}
+
 // One row of values into the table; `defaults`: for each column left out,
 // its DEFAULT's value, if it has one.
 Status insert_row(const Context& c, const TableRows& t, RowConstraints& constraints, const std::vector<Value>& values,
@@ -668,14 +746,17 @@ Status insert_row(const Context& c, const TableRows& t, RowConstraints& constrai
   // a constraint fails even a record over the limit (a row staged here is
   // taken back with the statement).
   const bool too_long = record.size() > c.max_value_size;
-  if (!rowid && constraints.reads_rowid()) {
-    // OP_NewRowid comes before the constraints: a CHECK reads the new rowid.
+  if (!rowid && (constraints.reads_rowid() || has_unique_index(t))) {
+    // OP_NewRowid comes before the constraints: a CHECK reads the new rowid,
+    // and a unique index's check comes before the record's size.
     Result<std::int64_t> id = c.txn->insert_with_new_rowid(*t.rows, std::move(record),
                                                            /*random_when_full=*/!t.table->autoincrement);
     if (!id.ok()) return id.status();
     row.rowid = id.value();
     const Status checked = constraints.check(row, nullptr);
     if (!checked.ok()) return checked;
+    const Status indexed = write_index_entries(c, t, nullptr, &row);
+    if (!indexed.ok()) return indexed;
     if (too_long) return kValueTooBig;
     out->last_rowid = id.value();
   } else {
@@ -686,6 +767,8 @@ Status insert_row(const Context& c, const TableRows& t, RowConstraints& constrai
       const Status inserted = c.txn->insert_with_rowid(*t.rows, *rowid, std::move(record));
       if (inserted.code() == StatusCode::kConstraint) return rowid_conflict(*t.table);
       if (!inserted.ok()) return inserted;
+      const Status indexed = write_index_entries(c, t, nullptr, &row);
+      if (!indexed.ok()) return indexed;
       if (too_long) return kValueTooBig;
       out->last_rowid = *rowid;
     } else {
@@ -693,6 +776,9 @@ Status insert_row(const Context& c, const TableRows& t, RowConstraints& constrai
       Result<std::int64_t> id = c.txn->insert_with_new_rowid(*t.rows, std::move(record),
                                                              /*random_when_full=*/!t.table->autoincrement);
       if (!id.ok()) return id.status();
+      row.rowid = id.value();
+      const Status indexed = write_index_entries(c, t, nullptr, &row);
+      if (!indexed.ok()) return indexed;
       out->last_rowid = id.value();
     }
   }
@@ -851,18 +937,19 @@ Status update_rows(const Context& c, WriteResult* out) {
     apply_affinities(*t.table, &next.columns);
     status = constraints.check(next, &up);
     if (!status.ok()) return status;
-    std::string record = encode_row(t, std::move(next.columns));
-    const bool too_long = record.size() > c.max_value_size;  // OP_MakeRecord, after OP_NotExists
-    if (new_rowid == rowid) {
-      if (too_long) return kValueTooBig;
-      c.txn->put(*t.rows, key, std::move(record));
-    } else {
+    std::string record = encode_row(t, next.columns);
+    // OP_MakeRecord comes after OP_NotExists and the unique indexes' checks.
+    const bool too_long = record.size() > c.max_value_size;
+    if (new_rowid != rowid) {
       c.txn->erase(*t.rows, key);
       const Status moved = c.txn->insert_with_rowid(*t.rows, new_rowid, std::move(record), /*counts_for_sequence=*/false);
       if (moved.code() == StatusCode::kConstraint) return rowid_conflict(*t.table);
       if (!moved.ok()) return moved;
-      if (too_long) return kValueTooBig;
     }
+    status = write_index_entries(c, t, &row, &next);
+    if (!status.ok()) return status;
+    if (too_long) return kValueTooBig;
+    if (new_rowid == rowid) c.txn->put(*t.rows, key, std::move(record));
     ++out->changes;
   }
   return Status::Ok();
@@ -879,10 +966,21 @@ Status delete_rows(const Context& c, WriteResult* out) {
   std::vector<std::int64_t> rowids;
   Status status = matching_rowids(c, t, del.where, evaluator, &rowids);
   if (!status.ok()) return status;
+  Row row;  // a row with indexes is read again for its entries' keys
   for (const std::int64_t rowid : rowids) {
     status = check_interrupt(c);
     if (!status.ok()) return status;
-    c.txn->erase(*t.rows, encode_rowid(rowid));
+    std::string key = encode_rowid(rowid);
+    if (!t.indexes.empty()) {
+      Result<Lookup> found = c.txn->get(*t.rows, key);
+      if (!found.ok()) return found.status();
+      if (!found.value().found) continue;
+      status = decode_row(*t.table, rowid, found.value().value, &row);
+      if (!status.ok()) return status;
+      status = write_index_entries(c, t, &row, nullptr);
+      if (!status.ok()) return status;
+    }
+    c.txn->erase(*t.rows, std::move(key));
     ++out->changes;
   }
   return Status::Ok();

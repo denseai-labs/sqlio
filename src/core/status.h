@@ -44,6 +44,7 @@ enum class StatusDetail : std::uint8_t {
   kRowid,       // CONSTRAINT: SQLITE_CONSTRAINT_ROWID (a rowid taken, no INTEGER PRIMARY KEY)
   kNotNull,     // CONSTRAINT: SQLITE_CONSTRAINT_NOTNULL (NULL in a NOT NULL column)
   kCheck,       // CONSTRAINT: SQLITE_CONSTRAINT_CHECK (a CHECK constraint false)
+  kUnique,      // CONSTRAINT: SQLITE_CONSTRAINT_UNIQUE (a UNIQUE index's key taken)
   kMissingCollation,  // ERROR: SQLITE_ERROR_MISSING_COLLSEQ (no collation of that name)
   kReadOnly,    // UNSUPPORTED: SQLITE_READONLY (the file or the connection is read-only)
   kTooBig,      // LIMIT_EXCEEDED: SQLITE_TOOBIG (an SQL text, value or row too long)

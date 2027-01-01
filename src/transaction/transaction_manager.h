@@ -115,6 +115,19 @@ class Transaction {
   // kSnapshotTooOld once the snapshot has expired.
   Status insert(VersionedTable& table, std::string key, std::string value);
 
+  // Inserts `key`, an entry of a unique index whose unique key (its columns
+  // without the rowid) every key of `unique` shares (ADR-0011
+  // "Uniqueness"). If a live entry with another key of that range is in
+  // this transaction's view or in the newest accepted state, the statement
+  // fails at once with kConstraint (the entry observed is recorded as a
+  // read); otherwise the range is recorded and checked again at commit,
+  // where an entry another transaction committed there meanwhile and that
+  // is live fails it with kConstraint, as a lost insert race. A range whose
+  // insert the transaction took back (statement rollback, ROLLBACK TO, a
+  // later delete) is not checked. kSnapshotTooOld once the snapshot has
+  // expired.
+  Status insert_unique(VersionedTable& table, const KeyRange& unique, std::string key, std::string value);
+
   // Forgets this transaction's writes to `table` (DROP TABLE of a table it
   // wrote, M4-5: the dropped table's pages are freed at commit, so nothing
   // may be written to them).
@@ -260,6 +273,13 @@ class Transaction {
   bool exclusive_ = false;  // holds the exclusive-writer token while active
   std::vector<ReadEntry> reads_;
   std::vector<ScanEntry> scans_;
+  // insert_unique's ranges, each with the key it inserted (commit step 3).
+  struct UniqueRead {
+    VersionedTable* table;
+    KeyRange range;
+    std::string key;
+  };
+  std::vector<UniqueRead> unique_reads_;
   std::map<VersionedTable*, StagedWrites, TableOrder> writes_;
   // Keys written by insert() (and not deleted since), per table.
   std::map<VersionedTable*, std::set<std::string, std::less<>>, TableOrder> inserts_;

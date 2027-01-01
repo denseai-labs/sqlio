@@ -226,10 +226,12 @@ TEST(CatalogDatabaseTest, ResolvesTheTablesOfASqliteFile) {
   EXPECT_TRUE(items->schema->columns[1].not_null);
   EXPECT_EQ(items->schema->columns[2].affinity, sql::Affinity::kReal);
   EXPECT_TRUE(items->schema->columns[2].has_default);
-  // A table with an index is read, not written, until M6-5 (M6-6c).
+  // A table with an index is written, its index with it (M6-5a).
   EXPECT_NE(items->table, nullptr);
   EXPECT_TRUE(items->table_status.ok());
-  EXPECT_EQ(items->write_status.code(), StatusCode::kUnsupported);
+  EXPECT_TRUE(items->write_status.ok());
+  ASSERT_EQ(items->indexes.size(), 1u);
+  EXPECT_NE(items->indexes[0].table, nullptr);
   const auto resolved_plain = db->resolve_table(*txn, "plain");
   ASSERT_TRUE(resolved_plain.ok()) << resolved_plain.status().to_string();
   const auto& plain = resolved_plain.value();

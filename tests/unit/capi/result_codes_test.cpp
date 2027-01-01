@@ -32,6 +32,7 @@ TEST(ResultCodesTest, EveryStatusHasItsSqliteCode) {
       {Status(StatusCode::kConstraint, StatusDetail::kRowid, "x"), SQLITE_CONSTRAINT_ROWID},
       {Status(StatusCode::kConstraint, StatusDetail::kNotNull, "x"), SQLITE_CONSTRAINT_NOTNULL},
       {Status(StatusCode::kConstraint, StatusDetail::kCheck, "x"), SQLITE_CONSTRAINT_CHECK},
+      {Status(StatusCode::kConstraint, StatusDetail::kUnique, "x"), SQLITE_CONSTRAINT_UNIQUE},
       {Status(StatusCode::kMismatch, "x"), SQLITE_MISMATCH},
       {Status(StatusCode::kError, "x"), SQLITE_ERROR},
       {Status(StatusCode::kError, StatusDetail::kMissingCollation, "x"), SQLITE_ERROR_MISSING_COLLSEQ},
@@ -67,6 +68,7 @@ TEST(ResultCodesTest, HeaderValuesAreSqlites) {
   EXPECT_EQ(SQLIO_CONSTRAINT_ROWID, SQLITE_CONSTRAINT_ROWID);
   EXPECT_EQ(SQLIO_CONSTRAINT_NOTNULL, SQLITE_CONSTRAINT_NOTNULL);
   EXPECT_EQ(SQLIO_CONSTRAINT_CHECK, SQLITE_CONSTRAINT_CHECK);
+  EXPECT_EQ(SQLIO_CONSTRAINT_UNIQUE, SQLITE_CONSTRAINT_UNIQUE);
   EXPECT_EQ(SQLIO_ERROR_MISSING_COLLSEQ, SQLITE_ERROR_MISSING_COLLSEQ);
   EXPECT_EQ(SQLIO_WARNING, SQLITE_WARNING);
   EXPECT_EQ(SQLIO_ROW, SQLITE_ROW);

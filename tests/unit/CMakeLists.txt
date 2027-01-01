@@ -20,6 +20,7 @@ add_executable(sqlio_unit_tests
   transaction/transaction_manager_test.cpp
   transaction/scan_validation_test.cpp
   transaction/insert_uniqueness_test.cpp
+  transaction/unique_index_test.cpp
   transaction/concurrency_proof_test.cpp
   transaction/garbage_collection_test.cpp
   transaction/cursor_test.cpp
@@ -33,6 +34,7 @@ add_executable(sqlio_unit_tests
   oracle/sqlite_oracle_test.cpp
   format/sqlite_codec_test.cpp
   format/compare_test.cpp
+  format/index_key_test.cpp
   api/database_registry_test.cpp
   api/file_check_test.cpp
   api/memory_registry_test.cpp
@@ -45,6 +47,7 @@ add_executable(sqlio_unit_tests
   capi/functions_test.cpp
   capi/indexed_read_test.cpp
   capi/constraints_test.cpp
+  capi/index_write_test.cpp
   capi/parameters_test.cpp
   capi/pragma_test.cpp
   capi/open_target_test.cpp
@@ -65,6 +68,7 @@ add_executable(sqlio_unit_tests
   storage/checkpoint_test.cpp
   storage/storage_failure_test.cpp
   storage/durable_table_test.cpp
+  storage/index_table_test.cpp
   storage/btree_test.cpp
   storage/btree_write_test.cpp
   storage/index_write_test.cpp

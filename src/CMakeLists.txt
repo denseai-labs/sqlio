@@ -16,9 +16,11 @@ add_library(sqlio
   storage/journal.cpp
   storage/storage.cpp
   storage/durable_table.cpp
+  storage/index_table.cpp
   storage/rowid.cpp
   storage/schema.cpp
   format/compare.cpp
+  format/index_key.cpp
   format/wal_format.cpp
   format/database_header.cpp
   format/sqlite_codec.cpp

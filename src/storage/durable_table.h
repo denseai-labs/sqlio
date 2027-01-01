@@ -8,6 +8,7 @@
 
 #include "core/result.h"
 #include "storage/pager.h"
+#include "storage/schema.h"
 #include "storage/table_base.h"
 #include "storage/versioned_table.h"
 
@@ -27,9 +28,9 @@ class BtreeTableBase final : public TableBase {
  public:
   // Table `name` of the database (names compare without case). NOT_FOUND
   // if there is none; UNSUPPORTED for an AUTOINCREMENT table without
-  // sqlite_sequence. A table with indexes, or of a file that is read-only
-  // for sqlio, is read; apply() then fails with UNSUPPORTED (for a table
-  // with indexes until M6-5 keeps them in step, write_refusal).
+  // sqlite_sequence. A table of a file that is read-only for sqlio is read;
+  // apply() then fails with UNSUPPORTED. Its indexes are tables of their
+  // own (index_table.h), which the engine keeps in step (M6-5a).
   static Result<std::unique_ptr<BtreeTableBase>> open(Pager& pager, const std::string& name);
 
   // A table a transaction creates (M4-5): it has no tree, and no rows,
@@ -49,7 +50,6 @@ class BtreeTableBase final : public TableBase {
   // Pager (M3-12a: the caller makes each commit durable first; from M3-12b
   // every commit is written to the WAL at once).
   Status begin_commit() override;
-  Status write_refusal() const override;
   void inserted_up_to(std::int64_t rowid) noexcept override { commit_inserted_ = rowid; }
   Result<Rows> scan(const KeyRange& range, std::size_t max_rows) override;
   // Puts insert or replace the row (the value must be a record: MISUSE
@@ -61,6 +61,10 @@ class BtreeTableBase final : public TableBase {
   // Where the table's row id counter starts: max(rowid), or for an
   // AUTOINCREMENT table max(that, its sqlite_sequence value) (spec §13).
   std::int64_t counter_floor() const noexcept { return counter_floor_; }
+  // The table's definition with its indexes, when sqlio matched them
+  // (table_definition); nullopt for a created table or an unmatched one.
+  const std::optional<TableDefinition>& definition() const noexcept { return definition_; }
+  bool writable() const noexcept { return writable_; }
   bool autoincrement() const noexcept { return autoincrement_; }
 
  private:
@@ -71,7 +75,7 @@ class BtreeTableBase final : public TableBase {
   PageNumber root_;  // 0 for a table created by a transaction until its commit
   std::string name_;
   bool writable_ = false;
-  bool indexed_ = false;  // has indexes: read, never written (write_refusal)
+  std::optional<TableDefinition> definition_;
   bool autoincrement_ = false;
   PageNumber sequence_root_ = 0;
   std::int64_t sequence_ = 0;          // sqlite_sequence value (committed)

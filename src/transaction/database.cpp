@@ -3,6 +3,7 @@
 #include "core/test_points.h"
 #include "storage/btree_write.h"
 #include "storage/durable_table.h"
+#include "storage/index_table.h"
 #include "storage/schema.h"
 #include "transaction/bind_table.h"
 #include "transaction/catalog_lookup.h"
@@ -20,6 +21,7 @@ namespace {
 constexpr Status kClosed(StatusCode::kMisuse, "the database is closed");
 constexpr Status kNoSuchTable(StatusCode::kNotFound, "no such table");
 constexpr Status kDroppedTable(StatusCode::kSnapshotTooOld, "the table was dropped by a later commit");
+constexpr Status kIndexNotInCatalog(StatusCode::kCorrupt, "an index of the table is not in the catalog");
 constexpr const char* kSequenceSql = "CREATE TABLE sqlite_sequence(name,seq)";  // SQLite's exact text
 constexpr Status kReadOnly(StatusCode::kUnsupported, StatusDetail::kReadOnly, "the database is read-only");
 constexpr Status kNotCreateTable(StatusCode::kMisuse, "not a CREATE TABLE statement");
@@ -141,6 +143,14 @@ Result<std::optional<ResolvedTable>> Database::resolve_table(Transaction& txn, c
     txn.hold(*table.value());  // before `table` goes: a DDL statement may let the database's reference go
     resolved.table = table.value().get();
     if (const TableBase* base = table.value()->base()) resolved.write_status = base->write_refusal();
+    std::lock_guard<std::mutex> guard(tables_mutex_);
+    const auto indexes = table_indexes_.find(resolved.entry.object_id);
+    if (indexes != table_indexes_.end()) {
+      for (const auto& index : indexes->second) {
+        txn.hold(*index.second);
+        resolved.indexes.push_back(ResolvedIndex{index.second.get(), index.first});
+      }
+    }
   } else {
     resolved.table_status = table.status();
   }
@@ -242,9 +252,26 @@ Result<std::shared_ptr<VersionedTable>> Database::object_table(const catalog::Ca
     if (!newest.value() || newest.value()->object_id != entry.object_id) return kDroppedTable;
     Result<std::unique_ptr<VersionedTable>> table = open_durable_table(*storage_.pager, entry.name);
     if (!table.ok()) return table.status();
+    // Its indexes, each a table of its own (M6-5a), by their catalog entries.
+    std::vector<std::pair<IndexDefinition, std::shared_ptr<VersionedTable>>> indexes;
+    std::vector<std::uint64_t> index_ids;
+    if (const auto* base = dynamic_cast<const BtreeTableBase*>(table.value()->base())) {
+      if (base->definition()) {
+        for (const IndexDefinition& index : base->definition()->indexes) {
+          const Result<std::optional<catalog::CatalogEntry>> found = committed_entry(index.name);
+          if (!found.ok()) return found.status();
+          if (!found.value() || found.value()->type != "index") return kIndexNotInCatalog;
+          indexes.emplace_back(index, std::shared_ptr<VersionedTable>(
+                                          open_index_table(*storage_.pager, index, base->writable())));
+          index_ids.push_back(found.value()->object_id);
+        }
+      }
+    }
     std::lock_guard<std::mutex> guard(tables_mutex_);
     result = std::shared_ptr<VersionedTable>(std::move(table).value());
     tables_.emplace(entry.object_id, result);
+    for (std::size_t i = 0; i < indexes.size(); ++i) tables_.emplace(index_ids[i], indexes[i].second);
+    table_indexes_[entry.object_id] = std::move(indexes);
     return Status::Ok();
   });
   if (!status.ok()) return status;
@@ -539,7 +566,7 @@ Status Database::drop_table_impl(Transaction& txn, const std::string& name, bool
       const Result<catalog::CatalogEntry> other = catalog::decode_entry(row.value);
       if (!other.ok()) return other.status();
       if (other.value().type == "index" && schemadef::same_name(other.value().table_name, entry.name)) {
-        return Status(StatusCode::kUnsupported, "a table with indexes is not dropped before M6-5");
+        return Status(StatusCode::kUnsupported, "a table with indexes is not dropped before M6-5b");
       }
       // SQLite deletes the table's statistics with it (sqlite3ClearStatTables).
       const std::string& other_name = other.value().name;
@@ -732,6 +759,7 @@ Status Database::close() {
   std::lock_guard<std::mutex> guard(tables_mutex_);
   created_bases_.clear();
   tables_.clear();
+  table_indexes_.clear();
   return status;
 }
 

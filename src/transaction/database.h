@@ -48,6 +48,13 @@ class PagerCommitLog final : public CommitLog {
 
 // A table a statement uses (roadmap M4-4): its catalog entry, its rows and
 // its definition.
+// One index of a resolved table (M6-5a): the table of its entries
+// (index_table.h), which every write of the table keeps in step.
+struct ResolvedIndex {
+  VersionedTable* table = nullptr;
+  IndexDefinition definition;
+};
+
 struct ResolvedTable {
   catalog::CatalogEntry entry;
   std::shared_ptr<const schemadef::TableSchema> schema;
@@ -61,6 +68,8 @@ struct ResolvedTable {
   // why they cannot be used (M6-4): an expression outside the subset.
   std::shared_ptr<const sql::TableConstraints> constraints;
   Status constraints_status;
+  // Its indexes, automatic ones included, in the file's order (M6-5a).
+  std::vector<ResolvedIndex> indexes;
 };
 
 class Database final : private catalog::CatalogFiles {
@@ -255,6 +264,9 @@ class Database final : private catalog::CatalogFiles {
   // writes take it.
   std::mutex tables_mutex_;
   std::map<std::uint64_t, std::shared_ptr<VersionedTable>> tables_;
+  // Each table's indexes, by the table's object id (their tables are in
+  // tables_ too, by their own object ids), opened with it (object_table).
+  std::map<std::uint64_t, std::vector<std::pair<IndexDefinition, std::shared_ptr<VersionedTable>>>> table_indexes_;
   std::map<std::uint64_t, BtreeTableBase*> created_bases_;  // tables created by transactions
   // The current commit's catalog changes, to undo if it fails (under the
   // commit mutex).

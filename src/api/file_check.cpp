@@ -16,6 +16,7 @@ namespace {
 // The engine's messages the report repeats, as binder.cpp, executor.cpp and
 // pragma.cpp word them.
 constexpr const char* kDefaultInsert = "an INSERT leaving out a column whose DEFAULT is not supported";
+constexpr const char* kIndexedDrop = "a table with indexes is not dropped before M6-5b";
 constexpr const char* kUnenforced =
     "writing a table joined by a foreign key while foreign_keys is on is not supported until M6-11";
 constexpr const char* kUtf16 = "SQL on a UTF-16 database is not supported";
@@ -44,7 +45,7 @@ struct Lift {
   const char* task;
 };
 constexpr Lift kLifts[] = {
-    {"a table with indexes", "M6-5 (indexes)"},
+    {"a table with indexes", "M6-5b (index DDL)"},
     {"writing a table with ON CONFLICT clauses", "M6-10 (ON CONFLICT)"},
     {"a CHECK of the table is not supported", "M6.5-6 (built-in functions)"},
     {"an INSERT leaving out a column whose DEFAULT", "M6.5-6 (built-in functions)"},
@@ -169,6 +170,9 @@ Result<FileCheck> check_database(Database& db, Transaction& txn) {
         default_refused = default_refused || b.constraints->default_status[j].code() == StatusCode::kUnsupported;
       }
       if (default_refused) limit.write.emplace_back(kDefaultInsert);
+      // database.cpp's DROP TABLE refusal (M6-5b lifts it).
+      Result<std::optional<ResolvedTable>> resolved = db.resolve_table(txn, e.name);
+      if (resolved.ok() && resolved.value() && !resolved.value()->indexes.empty()) limit.write.emplace_back(kIndexedDrop);
       if (joined_tables.count(key(e.name)) != 0) limit.write.emplace_back(kUnenforced);
     }
     // The executor runs no SQL on a UTF-16 database (exec::run_select,

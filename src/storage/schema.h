@@ -67,6 +67,7 @@ struct IndexDefinition {
   std::string name;
   PageNumber root = 0;
   bool unique = false;  // UNIQUE or PRIMARY KEY: NULLs never conflict
+  bool primary = false;  // the automatic index of a PRIMARY KEY that is not the rowid
   std::vector<int> columns;
   std::vector<sqlite_format::KeyColumn> key;  // collation and order per column
 };
