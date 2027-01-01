@@ -190,7 +190,7 @@ def test_check_reports_each_table_and_exits_with_3_when_something_is_refused(tmp
     assert lines[0].startswith("sqlio compatibility check of ")
     assert "  file: writable" in lines
     assert "  table plain: writable" in lines
-    assert any(line.startswith("  table indexed: unreadable:") and "M6-5" in line for line in lines)
+    assert any(line.startswith("  table indexed: read-only:") and "M6-5" in line for line in lines)
     assert any(line.startswith("  table strict_one: read-only:") and "M6-4" in line for line in lines)
     assert path.read_bytes() == before  # nothing written
 

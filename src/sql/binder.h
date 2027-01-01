@@ -67,6 +67,7 @@ struct BindTable {
   bool schema_table = false;      // sqlite_schema: read only, and named as both
   Status unusable;                // not OK: every statement on it fails so
   Status unwritable;              // not OK: INSERT and UPDATE fail so
+  Status read_only;               // not OK: INSERT, UPDATE and DELETE fail so
 };
 
 // The definition of a table name (schema already checked), or nothing if

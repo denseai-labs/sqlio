@@ -226,8 +226,10 @@ TEST(CatalogDatabaseTest, ResolvesTheTablesOfASqliteFile) {
   EXPECT_TRUE(items->schema->columns[1].not_null);
   EXPECT_EQ(items->schema->columns[2].affinity, sql::Affinity::kReal);
   EXPECT_TRUE(items->schema->columns[2].has_default);
-  EXPECT_EQ(items->table, nullptr) << "a table with an index is opened from M6";
-  EXPECT_EQ(items->table_status.code(), StatusCode::kUnsupported);
+  // A table with an index is read, not written, until M6-5 (M6-6c).
+  EXPECT_NE(items->table, nullptr);
+  EXPECT_TRUE(items->table_status.ok());
+  EXPECT_EQ(items->write_status.code(), StatusCode::kUnsupported);
   const auto resolved_plain = db->resolve_table(*txn, "plain");
   ASSERT_TRUE(resolved_plain.ok()) << resolved_plain.status().to_string();
   const auto& plain = resolved_plain.value();
@@ -237,6 +239,7 @@ TEST(CatalogDatabaseTest, ResolvesTheTablesOfASqliteFile) {
   EXPECT_EQ(plain->schema->rowid_alias, -1);
   EXPECT_NE(plain->table, nullptr);
   EXPECT_TRUE(plain->table_status.ok());
+  EXPECT_TRUE(plain->write_status.ok());
   EXPECT_FALSE(db->resolve_table(*txn, "items_name").value().has_value()) << "an index is no table";
   EXPECT_FALSE(db->resolve_table(*txn, "nosuch").value().has_value());
   EXPECT_EQ(db->resolve_table(*txn, "cheap").status().code(), StatusCode::kUnsupported);

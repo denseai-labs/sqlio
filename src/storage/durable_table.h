@@ -26,10 +26,10 @@ namespace sqlio {
 class BtreeTableBase final : public TableBase {
  public:
   // Table `name` of the database (names compare without case). NOT_FOUND
-  // if there is none; UNSUPPORTED for a table with indexes (kept in step
-  // from M6) or an AUTOINCREMENT table without sqlite_sequence. A table of
-  // a file that is read-only for sqlio can be read; apply() then fails
-  // with UNSUPPORTED.
+  // if there is none; UNSUPPORTED for an AUTOINCREMENT table without
+  // sqlite_sequence. A table with indexes, or of a file that is read-only
+  // for sqlio, is read; apply() then fails with UNSUPPORTED (for a table
+  // with indexes until M6-5 keeps them in step, write_refusal).
   static Result<std::unique_ptr<BtreeTableBase>> open(Pager& pager, const std::string& name);
 
   // A table a transaction creates (M4-5): it has no tree, and no rows,
@@ -49,6 +49,7 @@ class BtreeTableBase final : public TableBase {
   // Pager (M3-12a: the caller makes each commit durable first; from M3-12b
   // every commit is written to the WAL at once).
   Status begin_commit() override;
+  Status write_refusal() const override;
   void inserted_up_to(std::int64_t rowid) noexcept override { commit_inserted_ = rowid; }
   Result<Rows> scan(const KeyRange& range, std::size_t max_rows) override;
   // Puts insert or replace the row (the value must be a record: MISUSE
@@ -70,6 +71,7 @@ class BtreeTableBase final : public TableBase {
   PageNumber root_;  // 0 for a table created by a transaction until its commit
   std::string name_;
   bool writable_ = false;
+  bool indexed_ = false;  // has indexes: read, never written (write_refusal)
   bool autoincrement_ = false;
   PageNumber sequence_root_ = 0;
   std::int64_t sequence_ = 0;          // sqlite_sequence value (committed)

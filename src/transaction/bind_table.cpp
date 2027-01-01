@@ -61,6 +61,7 @@ sql::BindTable bind_table_of(const ResolvedTable& r) {
     }
   }
   if (schema.has_check || schema.has_conflict_clause || not_null) t.unwritable = kConstraints;
+  t.read_only = r.write_status;
   return t;
 }
 

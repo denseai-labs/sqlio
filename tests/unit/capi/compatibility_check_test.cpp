@@ -85,7 +85,8 @@ const Case kCases[] = {
      "CREATE TABLE t(a INTEGER PRIMARY KEY, b); CREATE INDEX t_b ON t(b); CREATE TABLE u(a, b UNIQUE);"
      "CREATE TABLE plain(a)",
      true,
-     {{"t", "unreadable"}, {"u", "unreadable"}, {"plain", "writable"}},
+     // Read, not written, until M6-5 (M6-6c); the file stays writable.
+     {{"t", "read-only"}, {"u", "read-only"}, {"plain", "writable"}},
      {{"t", "M6-5 (indexes)"}, {"u", "M6-5 (indexes)"}}},
     {"constraints", "CREATE TABLE t(a, b NOT NULL DEFAULT 0); CREATE TABLE c(a CHECK (a > 0))", true,
      {{"t", "read-only"}, {"c", "read-only"}},
@@ -107,9 +108,8 @@ const Case kCases[] = {
     {"a view", "CREATE TABLE t(a); CREATE VIEW v AS SELECT a FROM t", false,
      {{"t", "read-only"}, {"v", "unreadable"}}, {{"v", "M6.5 (views, triggers)"}, {"t", "the file's row says what"}}},
     {"a view and a plain index", "CREATE TABLE t(a); CREATE INDEX i ON t(a); CREATE VIEW v AS SELECT a FROM t", false,
-     // A table with an index sqlio can match is not opened at all, even in
-     // a file sqlio does not write.
-     {{"t", "unreadable"}, {"v", "unreadable"}}, {{"t", "M6-5 (indexes)"}}},
+     // A table with an index sqlio can match is read, not written (M6-6c).
+     {{"t", "read-only"}, {"v", "unreadable"}}, {{"t", "M6-5 (indexes)"}}},
     {"a trigger and a view (every blocker listed)",
      "CREATE TABLE t(a); CREATE TABLE log(a); CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log VALUES (new.a); END;"
      "CREATE VIEW v2 AS SELECT a FROM log",
@@ -153,7 +153,7 @@ const Case kCases[] = {
      {{"main", "not planned yet (file format, ADR-0007)"},
       {"t", "M6-5 (indexes); not planned yet (file format, ADR-0007)"}}},
     {"ANALYZE", "CREATE TABLE t(a); INSERT INTO t VALUES (1); CREATE INDEX i ON t(a); ANALYZE", true,
-     {{"t", "unreadable"}, {"sqlite_stat1", "unreadable"}}, {{"sqlite_stat1", "not planned yet (ANALYZE)"}}},
+     {{"t", "read-only"}, {"sqlite_stat1", "unreadable"}}, {{"sqlite_stat1", "not planned yet (ANALYZE)"}}},
 };
 
 TEST(CompatibilityCheckTest, TheReportMatchesWhatStatementsDo) {

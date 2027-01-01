@@ -4,11 +4,13 @@
 // The binder's view of a table (roadmap M4-6): sql::BindTable from the
 // catalog, as a transaction sees it (Database::resolve_table, a validated
 // read, D22), with what the M4 subset cannot do with it yet:
-// - unusable (UNSUPPORTED): a table with indexes, sqlite_sequence and the
-//   sqlite_stat tables (M6), WITHOUT ROWID and STRICT tables, a table with
-//   generated columns; a table a later commit dropped (SNAPSHOT_TOO_OLD);
+// - unusable (UNSUPPORTED): sqlite_sequence and the sqlite_stat tables
+//   (M6), WITHOUT ROWID and STRICT tables, a table with generated columns;
+//   a table a later commit dropped (SNAPSHOT_TOO_OLD);
 // - unwritable (UNSUPPORTED, INSERT and UPDATE): CHECK, NOT NULL and ON
-//   CONFLICT constraints, which M6 enforces.
+//   CONFLICT constraints, which M6 enforces;
+// - read_only (UNSUPPORTED, INSERT, UPDATE and DELETE): a table with
+//   indexes, read but not written until M6-5 (M6-6c).
 // sqlite_schema (also sqlite_master) is read only.
 
 #include "core/result.h"

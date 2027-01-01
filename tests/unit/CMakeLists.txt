@@ -43,6 +43,7 @@ add_executable(sqlio_unit_tests
   capi/compatibility_check_test.cpp
   capi/decltype_test.cpp
   capi/functions_test.cpp
+  capi/indexed_read_test.cpp
   capi/parameters_test.cpp
   capi/pragma_test.cpp
   capi/open_target_test.cpp

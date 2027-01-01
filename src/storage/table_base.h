@@ -55,6 +55,11 @@ class TableBase {
   // timestamp). Called for every written table of the commit, applied or
   // not.
   virtual void abandon() noexcept = 0;
+
+  // Why no transaction may write the table (INSERT, UPDATE and DELETE
+  // refused before they run), or OK. A table with indexes of a file SQLite
+  // wrote is read but not written until M6-5 keeps its indexes in step.
+  virtual Status write_refusal() const { return Status::Ok(); }
 };
 
 }  // namespace sqlio

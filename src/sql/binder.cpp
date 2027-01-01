@@ -193,6 +193,7 @@ class Binder {
   // INSERT, UPDATE, DELETE: as sqlite3IsReadOnly, then the caller's refusal.
   static Status writable(const BindTable& t, bool delete_only) {
     if (t.schema_table) return kSchemaReadOnly;
+    if (!t.read_only.ok()) return t.read_only;
     if (!delete_only && !t.unwritable.ok()) return t.unwritable;
     return Status::Ok();
   }

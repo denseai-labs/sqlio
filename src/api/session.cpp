@@ -176,8 +176,15 @@ Result<std::unique_ptr<Statement>> Session::prepare(std::string_view sql, std::s
     statement->prepared_ = true;
     if (temporary) (void)db_.manager().commit(*temporary);
     // A database that cannot be written fails DDL when it runs, as SQLite
-    // does (and as a read-only session does), not here.
-    if (!checked.ok() && checked.detail() != StatusDetail::kReadOnly) return checked;
+    // does (and as a read-only session does), not here. Where nothing may
+    // be written (a read-only session or file), a write is refused when it
+    // runs, before any refusal of the table it writes: SQLITE_READONLY, as
+    // SQLite's prepare accepts the statement (Statement::step).
+    const bool write = writes(st.kind) || st.kind == sql::StatementKind::kDropTable;
+    const bool nothing_written = options_.read_only || !db_.writable().ok();
+    const bool deferred = checked.detail() == StatusDetail::kReadOnly ||
+                          (nothing_written && write && checked.code() == StatusCode::kUnsupported);
+    if (!checked.ok() && !deferred) return checked;
   }
   return statement;
 }
@@ -653,6 +660,12 @@ Result<bool> Statement::start() {
     foreign_keys_at_prepare_ = session_.pragma_flags_.foreign_keys;
   }
   if (session_.options_.read_only) return kReadOnlyConnection;  // it never changed anything to count
+  // In a file that may not be written, a write is refused before anything
+  // else of it is checked, as SQLite's OP_Transaction refuses it.
+  if (writes(st.kind) || st.kind == sql::StatementKind::kDropTable) {
+    const Status writable = db.writable();
+    if (!writable.ok()) return writable;
+  }
   if (session_.txn_) {
     exec::WriteResult result;
     const Status status = run_in(*session_.txn_, &result);

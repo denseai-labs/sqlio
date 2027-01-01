@@ -133,6 +133,7 @@ Result<std::optional<ResolvedTable>> Database::resolve_table(Transaction& txn, c
   if (table.ok()) {
     txn.hold(*table.value());  // before `table` goes: a DDL statement may let the database's reference go
     resolved.table = table.value().get();
+    if (const TableBase* base = table.value()->base()) resolved.write_status = base->write_refusal();
   } else {
     resolved.table_status = table.status();
   }
@@ -471,7 +472,7 @@ Status Database::drop_table_impl(Transaction& txn, const std::string& name, bool
       const Result<catalog::CatalogEntry> other = catalog::decode_entry(row.value);
       if (!other.ok()) return other.status();
       if (other.value().type == "index" && schemadef::same_name(other.value().table_name, entry.name)) {
-        return Status(StatusCode::kUnsupported, "a table with indexes is not yet dropped transactionally (M6)");
+        return Status(StatusCode::kUnsupported, "a table with indexes is not dropped before M6-5");
       }
       // SQLite deletes the table's statistics with it (sqlite3ClearStatTables).
       const std::string& other_name = other.value().name;

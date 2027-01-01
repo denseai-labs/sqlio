@@ -50,10 +50,12 @@ class PagerCommitLog final : public CommitLog {
 struct ResolvedTable {
   catalog::CatalogEntry entry;
   std::shared_ptr<const schemadef::TableSchema> schema;
-  // Its rows, or nullptr with the reason in table_status: a table with
-  // indexes is not opened for transactions until M6 (UNSUPPORTED).
+  // Its rows, or nullptr with the reason in table_status.
   VersionedTable* table = nullptr;
   Status table_status;
+  // Not OK when no transaction may write it (TableBase::write_refusal): a
+  // table with indexes before M6-5.
+  Status write_status;
 };
 
 class Database final : private catalog::CatalogFiles {
@@ -109,7 +111,7 @@ class Database final : private catalog::CatalogFiles {
 
   // DROP TABLE [IF EXISTS] `name`: ERROR if there is no such table (unless
   // `if_exists`) or for sqlite_schema and sqlite_sequence; UNSUPPORTED for a
-  // table with indexes (M6). Forgets `txn`'s writes to the table.
+  // table with indexes (M6-5). Forgets `txn`'s writes to the table.
   Status drop_table(Transaction& txn, const std::string& name, bool if_exists);
 
   // The checks of create_table and drop_table without their writes, so

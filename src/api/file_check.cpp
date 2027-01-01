@@ -155,6 +155,10 @@ Result<FileCheck> check_database(Database& db, Transaction& txn) {
       table.reasons.push_back(text_of(bound.value()->unusable));
     } else if (bound.value()) {
       const sql::BindTable& b = *bound.value();
+      if (!b.read_only.ok()) {
+        table.access = Access::kReadOnly;
+        table.reasons.push_back(text_of(b.read_only));
+      }
       if (!b.unwritable.ok()) {
         table.access = Access::kReadOnly;
         table.reasons.push_back(text_of(b.unwritable));
