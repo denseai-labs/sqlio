@@ -6,6 +6,7 @@
 #include "storage/index_table.h"
 
 #include "core/bytes.h"
+#include "core/test_points.h"
 #include "format/index_key.h"
 #include "format/sqlite_codec.h"
 #include "storage/btree_write.h"
@@ -65,15 +66,21 @@ struct Fixture {
     index = table.indexes.at(0);
   }
 
+  // The range's entries, `batch` entries per reader, each reader after
+  // the first opened right after the last entry the one before gave.
   Entries scan(BtreeIndexBase& base, KeyRange range, std::size_t batch) {
     Entries out;
     for (;;) {
-      const Result<TableBase::Rows> rows = base.scan(range, batch);
-      EXPECT_TRUE(rows.ok()) << rows.status().to_string();
-      if (!rows.ok()) return out;
-      out.insert(out.end(), rows.value().rows.begin(), rows.value().rows.end());
-      if (!rows.value().more) return out;
-      EXPECT_FALSE(rows.value().rows.empty());
+      Result<std::unique_ptr<BaseReader>> reader = base.read(range);
+      EXPECT_TRUE(reader.ok()) << reader.status().to_string();
+      if (!reader.ok()) return out;
+      std::size_t taken = 0;
+      for (; taken < batch; ++taken) {
+        const Result<bool> at = reader.value()->next();
+        EXPECT_TRUE(at.ok()) << at.status().to_string();
+        if (!at.ok() || !at.value()) return out;
+        out.emplace_back(reader.value()->key(), reader.value()->value());
+      }
       range = range.resume_after(out.back().first);
     }
   }
@@ -145,6 +152,77 @@ TEST(IndexTableTest, BoundedAndPrefixScansHoldExactlyTheirKeys) {
     }
     ASSERT_FALSE(want.empty());
     ASSERT_EQ(got, want);
+    // Backwards from the prefix's end, which is no entry's key (and may not
+    // decode, or decode as another key): compared as keys (M6-5c-2).
+    KeyRange back = KeyRange::between(prefix, *sqlite_format::prefix_end(prefix));
+    back.reverse = true;
+    Entries got_back = f.scan(base, back, 7);
+    std::reverse(got_back.begin(), got_back.end());
+    ASSERT_EQ(got_back, want);
+  }
+}
+
+// A reader visits the entries of its range and the one past its end, which
+// ends it (M6-5g): no further read of the b-tree.
+TEST(IndexTableTest, AReadVisitsItsEntriesAndTheOnePastItsEnd) {
+  if (!test_points::enabled()) GTEST_SKIP() << "test points are compiled out";
+  Fixture f;
+  BtreeIndexBase base(*f.storage.pager, f.index, true, 4);
+  const Entries all = f.scan(base, KeyRange::all(), 2000);
+  for (const bool reverse : {false, true}) {
+    SCOPED_TRACE(reverse);
+    KeyRange range = KeyRange::between(all[100].first, all[150].first);
+    range.reverse = reverse;
+    std::size_t visits = 0;
+    test_points::ScopedHandler count("storage.index_table.scan.entry", [&] { ++visits; });
+    const Entries got = f.scan(base, range, 1000);
+    EXPECT_EQ(got.size(), 50u);
+    EXPECT_EQ(visits, 51u);
+  }
+}
+
+// Entries out of order in the file are CORRUPT, in either direction: built
+// from SQLite's file by swapping two cell pointers of the index's page.
+TEST(IndexTableTest, EntriesOutOfOrderAreCorrupt) {
+  TempDir dir;
+  const std::string path = dir.file("order.db");
+  {
+    OracleDb db(path);
+    db.exec("PRAGMA page_size=1024; CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT);"
+            "CREATE INDEX i ON t(b); INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd'), (5, 'e');");
+  }
+  PageNumber root = 0;
+  {
+    OsVfs vfs;
+    Storage storage = test_support::open_or_throw(vfs, path, StorageOptions());
+    root = table_definition(*storage.pager, "t").value().indexes.at(0).root;
+  }
+  ASSERT_GT(root, 1u);
+  const std::vector<unsigned char> file = test_support::read_file(path);
+  const std::size_t pointers = std::size_t{root - 1} * 1024 + 8;  // a leaf: 8-byte page header
+  ASSERT_EQ(file[pointers - 8], 10) << "the index's root is a leaf";
+  test_support::overwrite_file(path, pointers + 2,
+                               {file[pointers + 4], file[pointers + 5], file[pointers + 2], file[pointers + 3]});
+  OsVfs vfs;
+  Storage storage = test_support::open_or_throw(vfs, path, StorageOptions());
+  const IndexDefinition index = table_definition(*storage.pager, "t").value().indexes.at(0);
+  BtreeIndexBase base(*storage.pager, index, false, 4);
+  for (const bool reverse : {false, true}) {
+    SCOPED_TRACE(reverse);
+    KeyRange range = KeyRange::all();
+    range.reverse = reverse;
+    Result<std::unique_ptr<BaseReader>> reader = base.read(range);
+    ASSERT_TRUE(reader.ok());
+    Status status;
+    for (int i = 0; i < 10 && status.ok(); ++i) {
+      const Result<bool> at = reader.value()->next();
+      if (!at.ok()) {
+        status = at.status();
+      } else if (!at.value()) {
+        break;
+      }
+    }
+    EXPECT_EQ(status.code(), StatusCode::kCorrupt);
   }
 }
 

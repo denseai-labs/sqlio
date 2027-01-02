@@ -40,6 +40,7 @@ add_executable(sqlio_unit_tests
   api/memory_registry_test.cpp
   api/session_test.cpp
   api/sql_concurrency_proof_test.cpp
+  api/index_read_concurrency_test.cpp
   api/subset_test.cpp
   capi/capi_test.cpp
   capi/compatibility_check_test.cpp

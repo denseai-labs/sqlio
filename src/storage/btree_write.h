@@ -97,6 +97,10 @@ Result<std::optional<std::vector<sqlite_format::Value>>> index_entry_near(
 // free pages between scans), and is never kept across calls. It keeps the
 // checks of the other readers: an index page everywhere (CORRUPT
 // otherwise), no interior page without cells, at most kMaxDepth levels.
+// It does not check the entries' order (that needs the index's
+// collations: BtreeIndexBase's reader does), nor share an overflow budget
+// between cells: each entry's overflow chain is bounded by its payload's
+// size alone (read_payload).
 // Invariant: after a call that returned true it is on an entry (entry()),
 // after one that returned false it is at the end.
 class IndexCursor {

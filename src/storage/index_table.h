@@ -39,11 +39,9 @@ class BtreeIndexBase final : public TableBase {
   // The entry the key names (its columns and rowid), as a record; nullopt
   // if the index has none. CORRUPT for a key that is not an encoding.
   Result<std::optional<std::string>> get(std::string_view key) override;
+  // Entries in key order (both directions); a backwards range may end at a
+  // bound that is no entry's key (a prefix's end).
   Result<std::unique_ptr<BaseReader>> read(const KeyRange& range) override;
-  // Up to `max_rows` (> 0) entries in key order (both directions; read's
-  // batches); a backwards scan may start from a bound that is no entry's
-  // key (a prefix's end).
-  Result<Rows> scan(const KeyRange& range, std::size_t max_rows);
   Status begin_commit() override;
   // A put inserts its entry (the value must be its record), replacing an
   // entry of the same key (the same rowid and values equal under the
