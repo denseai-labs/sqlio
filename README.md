@@ -5,18 +5,21 @@
 
 # sqlio
 
+[![PyPI version](https://img.shields.io/pypi/v/sqlio)](https://pypi.org/project/sqlio/)
+[![PyPI downloads per month](https://img.shields.io/pypi/dm/sqlio)](https://pypistats.org/packages/sqlio)
+
 An experimental project: a from-scratch reimplementation of a SQLite-compatible relational database engine in strict C++17, built for multithreaded applications. Its defining goal is **concurrent write transactions**: many threads, each with its own connection, write to the same database at once while committed transactions stay serializable and durable. It has a C ABI, a C++ façade and a Python DB-API driver modelled on `sqlite3`; Django integration is planned.
 
 Databases are stored in SQLite format 3 and SQLite's WAL format: files created by SQLite 3 open and can be written, and sqlio's files open in SQLite ([ADR-0007](docs/adr/0007-sqlite-format-3-compatibility.md)); content outside the supported subset opens read-only.
 
 sqlio is an independent project. It is not affiliated with, sponsored by or endorsed by the SQLite project or its authors, and it does not contain or run SQLite code.
 
-**Status: milestones M0–M5 are done (Gate M4, SQL MVP, and Gate M4.5, C++ performance, passed on 2026-12-23; Gate M5, the Python driver, on 2026-12-24, with the first release, sqlio 0.0.1); M6, Django, is under way: user functions, adapters and converters (`detect_types`), `column_decltype` and named shared in-memory databases came with sqlio 0.0.2.** A single-table SQL subset (CREATE/DROP TABLE, INSERT, SELECT, UPDATE, DELETE, transactions) runs through a C ABI (`sqlio_*`), a C++ façade and the Python package `sqlio`, with concurrent writers, checked by differential tests against the pinned SQLite and CPython's `sqlite3`; see the [compatibility matrix](docs/compatibility/matrix.md) and the [SQL subset](docs/sql/spec.md). It is alpha: do not use it for data you cannot lose.
+**Status: milestones M0–M5 are done (Gate M4, SQL MVP, and Gate M4.5, C++ performance, passed on 2026-12-23; Gate M5, the Python driver, on 2026-12-24, with the first release, sqlio 0.0.1); M6, Django, is under way: user functions, adapters and converters (`detect_types`), `column_decltype` and named shared in-memory databases came with sqlio 0.0.2; since then, on main: the PRAGMAs Django's introspection reads, savepoints, `NOT NULL`, `DEFAULT`, `CHECK` and `COLLATE`, `UNIQUE` and `PRIMARY KEY` constraints, `CREATE INDEX`/`DROP INDEX`, the tables with indexes of SQLite's files written, and a compatibility check of database files (`python -m sqlio --check FILE`).** A single-table SQL subset (CREATE/DROP TABLE and INDEX, INSERT, SELECT, UPDATE, DELETE, transactions and savepoints) runs through a C ABI (`sqlio_*`), a C++ façade and the Python package `sqlio`, with concurrent writers, checked by differential tests against the pinned SQLite and CPython's `sqlite3`; see the [compatibility matrix](docs/compatibility/matrix.md) and the [SQL subset](docs/sql/spec.md). It is alpha: do not use it for data you cannot lose.
 
 ## Python
 
 ```
-pip install sqlio        # once the first tagged release is published; until then: pip install . from a checkout
+pip install sqlio        # the latest release from PyPI; or pip install . from a checkout for main
 ```
 
 ```python

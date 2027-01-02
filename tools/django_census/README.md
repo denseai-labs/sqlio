@@ -19,7 +19,12 @@ fail at the same first statement. So the census runs in two steps:
 2. **Classify** (`classify.py`): each group's sample is given to sqlio
    (CREATE TABLE executed as written; everything else prepared, not
    executed, against a constraint-free copy of every table the suite
-   created); the first thing sqlio refuses is the statement's blocker.
+   created, with the columns of all its versions: each CREATE TABLE of the
+   name, then the captured ALTER TABLE statements, among them the rename of
+   `new__t` to `t` by which Django's schema editor rebuilds a table); the
+   first thing sqlio refuses is the statement's blocker. Without the ALTERs,
+   an index on a column a rebuild added was read as an index on a string
+   literal, and counted as "an index on an expression".
 
 ## Running it
 

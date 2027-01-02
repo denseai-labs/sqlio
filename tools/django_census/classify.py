@@ -10,7 +10,12 @@ sample is given to sqlio:
   types, the INTEGER PRIMARY KEY kept, every constraint left out, built by
   reading each CREATE TABLE back through the standard library's sqlite3), so
   that statements bind against real tables and stop at what sqlio refuses
-  rather than at a missing table.
+  rather than at a missing table. A table has every column any of its
+  versions had: the columns of each CREATE TABLE of that name, then the
+  captured ALTER TABLE statements (RENAME TO, as Django's schema editor
+  renames "new__t" to "t" when it rebuilds a table, ADD COLUMN, RENAME
+  COLUMN) applied through sqlite3 until nothing changes, so that a statement
+  naming a column a rebuild added is not classified by the missing column.
 
 The first thing sqlio refuses in a statement is its blocker (the engine
 stops there; a statement may hold more). Blockers are ranked by how many
@@ -48,6 +53,7 @@ SQL_WORDS = {
 _CALL = re.compile(r"(?<![\w\"'.])([A-Za-z_][A-Za-z0-9_]*)\s*\(")
 _QUOTED = re.compile(r"\"(?:[^\"]|\"\")*\"|'(?:[^']|'')*'")
 _SAVEPOINT = re.compile(r'"s\d+_x\d+"')  # Django's generated savepoint names
+_RENAME_TO = re.compile(r'\bRENAME\s+TO\s+("(?:[^"]|"")*"|[^\s;]+)', re.IGNORECASE)
 
 
 def is_test(label):
@@ -70,30 +76,79 @@ def quote_identifier(name):
     return '"' + name.replace('"', '""') + '"'
 
 
+def _merge_tables(probe, columns):
+    """Adds the probe's tables and columns to `columns` (name -> {lower
+    column name: (name, type)}, in order); True if anything was new."""
+    changed = False
+    for (name,) in probe.execute("SELECT name FROM sqlite_schema WHERE type = 'table'").fetchall():
+        if name.startswith("sqlite_"):
+            continue
+        cols = probe.execute("SELECT * FROM pragma_table_xinfo(?)", (name,)).fetchall()
+        pks = [c for c in cols if c[5]]
+        table = columns.get(name)
+        new = table is None  # the rowid alias only from a table's first definition
+        if new:
+            table = columns[name] = {}
+            changed = True
+        for _cid, cname, ctype, _notnull, _default, pk, _hidden in cols:
+            if cname.lower() in table:
+                continue
+            if pk and len(pks) == 1 and ctype.upper() == "INTEGER" and new:
+                ctype = "INTEGER PRIMARY KEY"
+            table[cname.lower()] = (cname, ctype)
+            changed = True
+    return changed
+
+
+def _create_statement(name, table):
+    parts = [f"{quote_identifier(cname)} {ctype}".rstrip() for cname, ctype in table.values()]
+    return f'CREATE TABLE {quote_identifier(name)} ({", ".join(parts)})'
+
+
 def simplified_tables(groups):
-    """CREATE TABLE statements of columns only, from every table created."""
-    tables = {}
+    """CREATE TABLE statements of columns only, from every table created,
+    each with the columns of all its versions (see the module's docstring)."""
+    columns = {}
+    alters = []
     for group in groups.values():
         sample = group["sample"]
-        if first_word(sample) != "CREATE TABLE":
+        kind = first_word(sample)
+        if kind == "ALTER TABLE":
+            alters.append(sample)
+            continue
+        if kind != "CREATE TABLE":
             continue
         with closing(sqlite3.connect(":memory:")) as probe:
             try:
                 probe.execute(sample)
             except sqlite3.Error:
                 continue
-            for (name,) in probe.execute("SELECT name FROM sqlite_schema WHERE type = 'table'"):
-                if name in tables or name.startswith("sqlite_"):
+            _merge_tables(probe, columns)
+    # The captured order is lost (statements are grouped), so the ALTERs run
+    # again until they add nothing: a rename may need a column added first.
+    for _ in range(5):
+        changed = False
+        for sample in alters:
+            with closing(sqlite3.connect(":memory:")) as probe:
+                for name, table in columns.items():
+                    try:  # one that fails (two names equal but for case) must not stop the ALTER
+                        probe.execute(_create_statement(name, table))
+                    except sqlite3.Error:
+                        pass
+                try:
+                    target = _RENAME_TO.search(sample)
+                    if target:  # the rebuild dropped the old table before the rename
+                        name = target.group(1)
+                        if name.startswith('"'):
+                            name = name[1:-1].replace('""', '"')
+                        probe.execute(f"DROP TABLE IF EXISTS {quote_identifier(name)}")
+                    probe.execute(sample)
+                except sqlite3.Error:
                     continue
-                cols = probe.execute("SELECT * FROM pragma_table_xinfo(?)", (name,)).fetchall()
-                pks = [c for c in cols if c[5]]
-                parts = []
-                for _cid, cname, ctype, _notnull, _default, pk, _hidden in cols:
-                    if pk and len(pks) == 1 and ctype.upper() == "INTEGER":
-                        ctype = "INTEGER PRIMARY KEY"
-                    parts.append(f"{quote_identifier(cname)} {ctype}".rstrip())
-                tables[name] = f'CREATE TABLE {quote_identifier(name)} ({", ".join(parts)})'
-    return tables
+                changed = _merge_tables(probe, columns) or changed
+        if not changed:
+            break
+    return {name: _create_statement(name, table) for name, table in columns.items()}
 
 
 def refused_functions(sql):
