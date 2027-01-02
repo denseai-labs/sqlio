@@ -65,23 +65,43 @@ Result<std::optional<std::string>> CatalogBase::get(std::string_view key) {
   return it->second;
 }
 
-Result<std::unique_ptr<BaseReader>> CatalogBase::read(const KeyRange& range) {
-  return std::unique_ptr<BaseReader>(std::make_unique<BatchReader<CatalogBase>>(*this, range));
-}
+namespace {
 
-Result<TableBase::Rows> CatalogBase::scan(const KeyRange& range, std::size_t max_rows) {
-  Rows out;
-  range.in_order(rows_, [&](auto it, auto last) {
-    for (; it != last; ++it) {
-      if (!it->second) continue;  // deleted
-      if (out.rows.size() == max_rows) {
-        out.more = true;
-        break;
-      }
-      out.rows.emplace_back(it->first, *it->second);
+// The catalog's live rows of one range, in scan order (M6-5g): a walk of
+// its map between the range's bounds, deleted rows skipped. Lives within
+// the caller's latched call (BaseReader): the map does not change meanwhile.
+class CatalogReader final : public BaseReader {
+ public:
+  using Rows = CatalogBase::Rows;
+  CatalogReader(Rows::const_iterator first, Rows::const_iterator last, bool reverse)
+      : first_(first), last_(last), reverse_(reverse) {}
+
+  Result<bool> next() override {
+    while (first_ != last_) {
+      const Rows::const_iterator row = reverse_ ? --last_ : first_++;
+      if (!row->second) continue;  // deleted
+      key_ = row->first;
+      value_ = *row->second;
+      return true;
     }
-  });
-  return out;
+    return false;
+  }
+  const std::string& key() const noexcept override { return key_; }
+  std::string& value() noexcept override { return value_; }
+
+ private:
+  Rows::const_iterator first_;  // the rows not read yet: [first_, last_)
+  Rows::const_iterator last_;
+  bool reverse_;
+  std::string key_;
+  std::string value_;
+};
+
+}  // namespace
+
+Result<std::unique_ptr<BaseReader>> CatalogBase::read(const KeyRange& range) {
+  const auto [first, last] = range.bounds(rows_);
+  return std::unique_ptr<BaseReader>(std::make_unique<CatalogReader>(first, last, range.reverse));
 }
 
 Status CatalogBase::begin_commit() {

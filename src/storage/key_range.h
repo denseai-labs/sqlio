@@ -40,13 +40,22 @@ struct KeyRange {
     return reverse ? a > b : a < b;
   }
 
-  // Pass the map's half-open iterator range to fn in scan order. Use
-  // the same bounds for version chains, staged writes and catalog rows.
-  template <class Map, class Fn>
-  auto in_order(const Map& map, Fn fn) const {
+  // The map's entries within the range, as a half-open iterator range in
+  // key order (whichever the direction). The same bounds for version
+  // chains, staged writes and catalog rows.
+  template <class Map>
+  std::pair<typename Map::const_iterator, typename Map::const_iterator> bounds(const Map& map) const {
     auto first = !start ? map.begin() : start_inclusive ? map.lower_bound(*start) : map.upper_bound(*start);
     const auto last = end ? map.lower_bound(*end) : map.end();
     if (start && end && *start >= *end) first = last;
+    return {first, last};
+  }
+
+  // Pass the map's entries within the range to fn, as a half-open iterator
+  // range in scan order.
+  template <class Map, class Fn>
+  auto in_order(const Map& map, Fn fn) const {
+    const auto [first, last] = bounds(map);
     if (reverse) return fn(std::make_reverse_iterator(last), std::make_reverse_iterator(first));
     return fn(first, last);
   }

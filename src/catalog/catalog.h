@@ -99,9 +99,9 @@ class CatalogBase final : public TableBase {
   }
 
   Result<std::optional<std::string>> get(std::string_view key) override;
+  // The rows by key (a deleted one nullopt, see rows_), as read() walks them.
+  using Rows = std::map<std::string, std::optional<std::string>, std::less<>>;
   Result<std::unique_ptr<BaseReader>> read(const KeyRange& range) override;
-  // Up to `max_rows` (> 0) live keys of `range`, in scan order (read's batches).
-  Result<Rows> scan(const KeyRange& range, std::size_t max_rows);
   Status begin_commit() override;
   Status apply(const StagedWrites& writes) override;
   void abandon() noexcept override;
@@ -118,7 +118,7 @@ class CatalogBase final : public TableBase {
  private:
   // A deleted row stays as nullopt until the next commit begins, so that
   // abandon() can put its value back without allocating.
-  std::map<std::string, std::optional<std::string>, std::less<>> rows_;
+  Rows rows_;
   // What apply() replaced, to put back if the commit fails: the key, and
   // whether apply() added it (else the value it replaced, moved here).
   struct Undo {

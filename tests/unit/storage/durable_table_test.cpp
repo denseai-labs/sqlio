@@ -605,9 +605,18 @@ TEST(DurableTableTest, AnExpiredSnapshotRefusesACollectedEntryInARangeItTookBack
 class ThrowingBase final : public TableBase {
  public:
   Result<std::optional<std::string>> get(std::string_view) override { return std::optional<std::string>(); }
-  Result<Rows> scan(const KeyRange&, std::size_t) { return Rows(); }  // no rows
-  Result<std::unique_ptr<BaseReader>> read(const KeyRange& range) override {
-    return std::unique_ptr<BaseReader>(std::make_unique<BatchReader<ThrowingBase>>(*this, range));
+  // No rows.
+  class Empty final : public BaseReader {
+   public:
+    Result<bool> next() override { return false; }
+    const std::string& key() const noexcept override { return none_; }
+    std::string& value() noexcept override { return none_; }
+
+   private:
+    std::string none_;
+  };
+  Result<std::unique_ptr<BaseReader>> read(const KeyRange&) override {
+    return std::unique_ptr<BaseReader>(std::make_unique<Empty>());
   }
   Status begin_commit() override { return Status::Ok(); }
   Status apply(const StagedWrites&) override { throw std::bad_alloc(); }

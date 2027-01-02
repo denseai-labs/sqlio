@@ -27,6 +27,20 @@ namespace sqlio {
 namespace catalog {
 namespace {
 
+// The rows a base's reader gives for `range`, in scan order.
+std::vector<std::pair<std::string, std::string>> read_all(TableBase& base, const KeyRange& range) {
+  std::vector<std::pair<std::string, std::string>> rows;
+  Result<std::unique_ptr<BaseReader>> reader = base.read(range);
+  EXPECT_TRUE(reader.ok());
+  if (!reader.ok()) return rows;
+  for (;;) {
+    const Result<bool> at = reader.value()->next();
+    EXPECT_TRUE(at.ok());
+    if (!at.ok() || !at.value()) return rows;
+    rows.emplace_back(reader.value()->key(), reader.value()->value());
+  }
+}
+
 using test_support::OracleDb;
 using test_support::require_ok;
 using test_support::TempDir;
@@ -174,10 +188,33 @@ TEST(CatalogTest, TheBaseTakesBackAnAbandonedCommit) {
   EXPECT_EQ(base.get("oa").value(), std::optional<std::string>(a_changed));
   EXPECT_FALSE(base.get("ob").value().has_value());
   // While applied, the deleted row is skipped and the rest still scanned.
-  const auto pending = base.scan(KeyRange::all(), 10).value().rows;
+  const auto pending = read_all(base, KeyRange::all());
   ASSERT_EQ(pending.size(), 2u);
   EXPECT_EQ(pending[0].first, "oa");
   EXPECT_EQ(pending[1].first, "oc");
+  // Backwards, and within bounds, alike (M6-5g: the catalog's reader).
+  KeyRange back = KeyRange::all();
+  back.reverse = true;
+  const auto backwards = read_all(base, back);
+  ASSERT_EQ(backwards.size(), 2u);
+  EXPECT_EQ(backwards[0].first, "oc");
+  EXPECT_EQ(backwards[1].first, "oa");
+  KeyRange after_oa = KeyRange::all().resume_after("oa");
+  const auto tail = read_all(base, after_oa);
+  ASSERT_EQ(tail.size(), 1u);
+  EXPECT_EQ(tail[0].first, "oc");
+  back.end = "oc";
+  const auto before_oc = read_all(base, back);
+  ASSERT_EQ(before_oc.size(), 1u);
+  EXPECT_EQ(before_oc[0].first, "oa");
+  back.start = "ob";
+  EXPECT_TRUE(read_all(base, back).empty()) << "only ob, deleted, lies in [ob, oc)";
+  KeyRange inverted = KeyRange::all();
+  inverted.start = "oc";
+  inverted.end = "oa";
+  EXPECT_TRUE(read_all(base, inverted).empty()) << "a start past the end";
+  inverted.reverse = true;
+  EXPECT_TRUE(read_all(base, inverted).empty());
   base.abandon();
   EXPECT_EQ(base.get("oa").value(), std::optional<std::string>(a1));
   EXPECT_EQ(base.get("ob").value(), std::optional<std::string>(b2));
@@ -188,7 +225,7 @@ TEST(CatalogTest, TheBaseTakesBackAnAbandonedCommit) {
   require_ok(base.begin_commit(), "the next commit");
   base.abandon();
   EXPECT_EQ(base.get("oa").value(), std::optional<std::string>(a_changed));
-  EXPECT_EQ(base.scan(KeyRange::all(), 10).value().rows.size(), 2u);
+  EXPECT_EQ(read_all(base, KeyRange::all()).size(), 2u);
 }
 
 TEST(CatalogTest, EntriesRoundTrip) {
