@@ -13,6 +13,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace sqlio {
 namespace btree {
@@ -95,6 +96,59 @@ Status scan_table(Pager& pager, PageNumber root,
 Status scan_table_from(Pager& pager, PageNumber root, std::int64_t first_rowid,
                        const std::function<Status(std::int64_t rowid, std::string& payload)>& visit,
                        const bool* stop = nullptr, bool reverse = false);
+
+// A table b-tree read one row at a time in rowid order, forward or
+// backwards (M6-5g): scan_table_from as a pull, with the same checks and
+// reads (rowids strictly in order and within the keys of their subtree, no
+// page twice, at most kMaxDepth levels, a non-root page with cells, the
+// overflow budget; a page reached twice is also caught by the rowid order
+// and key bounds, the check naming it is defence in depth), so a reader
+// takes only the rows it uses. It owns its
+// path of pages (each a pinned copy); it lives within one read of the
+// table under the caller's latch, never across a change of the file.
+// After start() or next() returned true it is on a row; after false or an
+// error, at the end.
+class TableCursor {
+ public:
+  // From `first_rowid` on in scan order (>= forward, <= backwards), or
+  // from the first row when nullopt; up to `last_rowid` in scan order when
+  // given (a row past it ends the cursor, its payload not read).
+  TableCursor(Pager& pager, PageNumber root, bool forward, std::optional<std::int64_t> first_rowid,
+              std::optional<std::int64_t> last_rowid = std::nullopt);
+  TableCursor(const TableCursor&) = delete;
+  TableCursor& operator=(const TableCursor&) = delete;
+
+  // On to the next row (the first, the first time): true, or false at the end.
+  Result<bool> next();
+  std::int64_t rowid() const noexcept { return rowid_; }
+  // The row's record, which the caller may move out.
+  std::string& payload() noexcept { return payload_; }
+
+ private:
+  struct Level {
+    Page page;
+    int depth = 0;                       // the root's is 0
+    std::uint16_t done = 0;              // cells taken, in scan order
+    std::optional<std::int64_t> lower;   // the subtree's rows lie in (lower, upper]
+    std::optional<std::int64_t> upper;
+    PageNumber right = 0;                // interior: the child still to walk after the cells
+  };
+  Status push(PageNumber number, int depth, std::optional<std::int64_t> lower, std::optional<std::int64_t> upper);
+  Result<bool> fail(Status status);
+
+  Pager& pager_;
+  bool forward_;
+  std::optional<std::int64_t> from_;
+  std::optional<std::int64_t> to_;
+  std::vector<Level> path_;             // root first
+  std::vector<bool> seen_;              // pages read, by number (none twice)
+  std::uint64_t overflow_budget_;
+  std::optional<std::int64_t> last_;    // the last rowid read
+  std::int64_t rowid_ = 0;
+  std::string payload_;
+  PageNumber root_;
+  bool started_ = false;
+};
 
 // The payload of the row with `rowid`, or nullopt if there is none.
 Result<std::optional<std::string>> find_row(Pager& pager, PageNumber root, std::int64_t rowid);

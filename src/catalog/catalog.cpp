@@ -65,6 +65,10 @@ Result<std::optional<std::string>> CatalogBase::get(std::string_view key) {
   return it->second;
 }
 
+Result<std::unique_ptr<BaseReader>> CatalogBase::read(const KeyRange& range) {
+  return std::unique_ptr<BaseReader>(std::make_unique<BatchReader<CatalogBase>>(*this, range));
+}
+
 Result<TableBase::Rows> CatalogBase::scan(const KeyRange& range, std::size_t max_rows) {
   Rows out;
   range.in_order(rows_, [&](auto it, auto last) {

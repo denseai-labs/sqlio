@@ -740,6 +740,30 @@ TEST(BtreeReadTest, AnEmptyChildPageIsCorrupt) {
             StatusCode::kCorrupt);
 }
 
+// The rightmost child too (M6-5g: TableCursor walks it after the cells of
+// its parent, at its parent's depth plus one), either way.
+TEST(BtreeReadTest, AnEmptyRightmostChildIsCorruptEitherWay) {
+  TempDir dir;
+  const auto db = standard_database(dir, "emptyright.db");
+  PageNumber right = 0;
+  {
+    Opened opened(db.first);
+    right = btree::read_page(*opened.pager, db.second).value().right_child;
+  }
+  ASSERT_NE(right, 0u);
+  test_support::overwrite_file(db.first, std::size_t{right - 1} * 1024 + 3, {0, 0});  // no cells
+  Opened opened(db.first);
+  const auto visit = [](std::int64_t, const std::string&) { return Status::Ok(); };
+  EXPECT_EQ(btree::scan_table(*opened.pager, db.second, visit).code(), StatusCode::kCorrupt);
+  for (const bool reverse : {false, true}) {
+    SCOPED_TRACE(reverse);
+    EXPECT_EQ(btree::scan_table_from(*opened.pager, db.second, reverse ? std::numeric_limits<std::int64_t>::max() : 1,
+                                     visit, nullptr, reverse)
+                  .code(),
+              StatusCode::kCorrupt);
+  }
+}
+
 // find_row has no visited set: the depth limit ends a cycle.
 TEST(BtreeReadTest, FindRowEndsACycleAtTheDepthLimit) {
   TempDir dir;

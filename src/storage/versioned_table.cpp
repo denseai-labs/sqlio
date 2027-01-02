@@ -19,6 +19,9 @@ bool is_expired(const std::atomic<bool>* expired) noexcept {
 // A read of a table a later commit dropped (its pages freed): SNAPSHOT_TOO_OLD
 // with its own message, not the long-reader limit's (SQL spec §9).
 constexpr Status kDroppedTable(StatusCode::kSnapshotTooOld, "the table was dropped by a later commit");
+// Rows a merged batch makes room for at once (a LIMIT's small batch in one
+// allocation, a large one growing as it fills).
+constexpr std::size_t kReservedRows = 64;
 
 }  // namespace
 
@@ -164,57 +167,51 @@ VersionedTable::ScanBatch VersionedTable::scan(const KeyRange& range, Timestamp 
 template <class Iterator>
 VersionedTable::ScanBatch VersionedTable::scan_with_base(
     const KeyRange& range, Timestamp snapshot, std::size_t max_rows, Iterator it, Iterator last) const {
-  // The base's keys merged with the chains' keys (a chain decides for its
-  // key). The base gives at most visit_limit keys; if it has more, this
-  // batch ends at its last key, so no chain key beyond it is skipped.
-  ScanBatch batch;
-  const std::size_t visit_limit = max_rows + kExtraVisitsPerBatch;
-  // Without chains every base row is visible. Asking for extra rows here
-  // would read them again and again on subsequent batches.
-  Result<TableBase::Rows> base = base_->scan(range, it == last ? max_rows : visit_limit);
-  if (!base.ok()) {
-    batch.error = base.status();
+  // The base's keys merged with the chains' keys, in scan order (a chain
+  // decides for its key). The base is read one key at a time, only as far
+  // as the merge goes (M6-5g): the batch ends where the merge ends, never
+  // at a batch of the base's own.
+  const auto failed = [](Status status) {
+    ScanBatch batch;  // a failure gives no rows
+    batch.error = std::move(status);
     return batch;
-  }
-  auto& base_rows = base.value().rows;  // this batch's own: its values are moved out
-  batch.rows.reserve(std::min(max_rows, base_rows.size()));
-  const std::optional<std::string> bound =
-      base.value().more && !base_rows.empty() ? std::optional<std::string>(base_rows.back().first) : std::nullopt;
-  std::size_t j = 0;
+  };
+  Result<std::unique_ptr<BaseReader>> opened = base_->read(range);
+  if (!opened.ok()) return failed(opened.status());
+  BaseReader& base = *opened.value();  // destroyed with this call, under the latch
+  Result<bool> base_left = base.next();
+  if (!base_left.ok()) return failed(base_left.status());
+  ScanBatch batch;
+  batch.rows.reserve(std::min<std::size_t>(max_rows, kReservedRows));
+  const std::size_t visit_limit = max_rows + kExtraVisitsPerBatch;
   for (;;) {
-    const bool chain_left = it != last && (!bound || !range.precedes(*bound, it->first));
-    const bool base_left = j < base_rows.size();
-    if (!chain_left && !base_left) break;
+    const bool chain_left = it != last;
+    if (!chain_left && !base_left.value()) break;
     if (batch.visited == visit_limit) {  // bound the time the latch is held
       batch.more = true;
       break;
     }
-    const bool from_chain = chain_left && (!base_left || !range.precedes(base_rows[j].first, it->first));
-    const std::string& key = from_chain ? it->first : base_rows[j].first;
+    const bool from_chain = chain_left && (!base_left.value() || !range.precedes(base.key(), it->first));
     std::optional<Row> row;
     if (from_chain) {
       const Version* version = visible(it->second, snapshot);
-      if (version != nullptr && version->value.has_value()) row = Row{key, *version->value, version->cts};
+      if (version != nullptr && version->value.has_value()) row = Row{it->first, *version->value, version->cts};
     } else {
-      row = Row{key, std::move(base_rows[j].second), kNoTimestamp};
+      row = Row{base.key(), std::move(base.value()), kNoTimestamp};
     }
     if (row.has_value() && batch.rows.size() == max_rows) {  // a further visible row exists
       batch.more = true;
       break;
     }
     ++batch.visited;
-    batch.resume_key = key;
+    batch.resume_key = from_chain ? it->first : base.key();
     if (row.has_value()) batch.rows.push_back(std::move(*row));
-    if (from_chain) {
-      if (base_left && base_rows[j].first == it->first) ++j;  // the chain decides for its key
-      ++it;
-    } else {
-      ++j;
+    const bool base_too = !from_chain || (base_left.value() && base.key() == it->first);  // the chain decides for its key
+    if (from_chain) ++it;
+    if (base_too) {
+      base_left = base.next();
+      if (!base_left.ok()) return failed(base_left.status());
     }
-  }
-  if (!batch.more && bound.has_value()) {  // stopped at the base batch's last key
-    batch.more = true;
-    batch.resume_key = *bound;
   }
   if (!batch.more) batch.resume_key.clear();
   return batch;

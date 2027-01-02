@@ -139,43 +139,60 @@ std::optional<std::int64_t> first_rowid(const std::string& bound, bool inclusive
   return rowid;
 }
 
+// The rows of a rowid range through a TableCursor (M6-5g): each row the
+// cursor gives is one visit; the cursor stops at the range's end without
+// reading the row past it.
+class BtreeTableReader final : public BaseReader {
+ public:
+  // An empty range when low > high.
+  BtreeTableReader(Pager& pager, PageNumber root, std::int64_t low, std::int64_t high, bool reverse)
+      : cursor_(pager, root, !reverse, reverse ? high : low, reverse ? low : high),
+        done_(root == 0 || low > high) {}
+
+  Result<bool> next() override {
+    if (done_) return false;
+    const Result<bool> at = cursor_.next();
+    if (!at.ok() || !at.value()) {
+      done_ = true;
+      return at;
+    }
+    SQLIO_TEST_POINT("storage.durable_table.scan.row");
+    key_ = encode_rowid(cursor_.rowid());
+    return true;
+  }
+  const std::string& key() const noexcept override { return key_; }
+  std::string& value() noexcept override { return cursor_.payload(); }
+
+ private:
+  btree::TableCursor cursor_;  // within [low, high]
+  bool done_;
+  std::string key_;
+};
+
 }  // namespace
 
-Result<TableBase::Rows> BtreeTableBase::scan(const KeyRange& range, std::size_t max_rows) {
-  Rows result;
-  if (root_ == 0) return result;  // created, not committed yet
+Result<std::unique_ptr<BaseReader>> BtreeTableBase::read(const KeyRange& range) {
   // Convert [start, end) once. Check for an empty range before subtracting
   // from the exclusive end (which may itself be INT64_MIN).
   std::int64_t low = std::numeric_limits<std::int64_t>::min();
+  std::int64_t high = std::numeric_limits<std::int64_t>::max();
+  bool empty = false;
   if (range.start) {
     const auto start = first_rowid(*range.start, range.start_inclusive);
-    if (!start) return result;
-    low = *start;
+    if (start) {
+      low = *start;
+    } else {
+      empty = true;
+    }
   }
   const auto end = range.end ? first_rowid(*range.end, true) : std::nullopt;
-  if (end && low >= *end) return result;
-  const std::int64_t high = end ? *end - 1 : std::numeric_limits<std::int64_t>::max();
-  result.rows.reserve(std::min<std::size_t>(max_rows, 1024));
-  bool stop = false;
-  const Status scanned = btree::scan_table_from(
-      pager_, root_, range.reverse ? high : low,
-      [&](std::int64_t rowid, std::string& payload) {
-        SQLIO_TEST_POINT("storage.durable_table.scan.row");
-        if (rowid < low || rowid > high) {
-          stop = true;
-          return Status::Ok();
-        }
-        if (result.rows.size() == max_rows) {  // one more row exists
-          result.more = true;
-          stop = true;
-          return Status::Ok();
-        }
-        result.rows.emplace_back(encode_rowid(rowid), std::move(payload));  // the scan's own copy
-        return Status::Ok();
-      },
-      &stop, range.reverse);
-  if (!scanned.ok()) return scanned;
-  return result;
+  if (end && low >= *end) empty = true;
+  if (end && !empty) high = *end - 1;
+  if (empty) {  // low > high: the reader reads nothing
+    low = 1;
+    high = 0;
+  }
+  return std::unique_ptr<BaseReader>(std::make_unique<BtreeTableReader>(pager_, root_, low, high, range.reverse));
 }
 
 Status BtreeTableBase::write_sequence(std::int64_t seq) {

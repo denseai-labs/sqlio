@@ -44,6 +44,10 @@ Result<std::optional<std::string>> BtreeIndexBase::get(std::string_view key) {
   return std::optional<std::string>(sqlite_format::encode_record(*entry.value(), schema_format_));
 }
 
+Result<std::unique_ptr<BaseReader>> BtreeIndexBase::read(const KeyRange& range) {
+  return std::unique_ptr<BaseReader>(std::make_unique<BatchReader<BtreeIndexBase>>(*this, range));
+}
+
 Result<TableBase::Rows> BtreeIndexBase::scan(const KeyRange& range, std::size_t max_rows) {
   Rows result;
   if (definition_.root == 0) return result;  // created, not committed yet

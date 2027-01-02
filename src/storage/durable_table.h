@@ -51,7 +51,7 @@ class BtreeTableBase final : public TableBase {
   // every commit is written to the WAL at once).
   Status begin_commit() override;
   void inserted_up_to(std::int64_t rowid) noexcept override { commit_inserted_ = rowid; }
-  Result<Rows> scan(const KeyRange& range, std::size_t max_rows) override;
+  Result<std::unique_ptr<BaseReader>> read(const KeyRange& range) override;
   // Puts insert or replace the row (the value must be a record: MISUSE
   // otherwise), deletes remove it; an AUTOINCREMENT table's sqlite_sequence
   // row follows the largest rowid ever written, as SQLite keeps it.

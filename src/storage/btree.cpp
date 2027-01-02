@@ -237,77 +237,6 @@ namespace {
 
 // Rows of a table subtree, in order, with the range its parent allows:
 // (lower, upper] where `lower` is exclusive (none for the leftmost).
-struct TableScan {
-  Pager& pager;
-  const std::function<Status(std::int64_t, std::string&)>& visit;
-  Visited visited_pages;
-  std::uint64_t overflow_budget;
-  std::optional<std::int64_t> last;  // last rowid visited
-  std::optional<std::int64_t> from;  // first rowid allowed in scan order
-  const bool* stop = nullptr;        // set by visit to end the scan early
-  bool reverse = false;
-  bool stopped() const { return stop != nullptr && *stop; }
-
-  // Rows of the subtree must lie in (lower, upper].
-  Status walk(PageNumber number, int depth, std::optional<std::int64_t> lower,
-              std::optional<std::int64_t> upper) {
-    if (depth >= kMaxDepth) return kTooDeep;
-    if (number != 0 && number <= pager.page_count() && !visited_pages.first_time(number)) {
-      return kPageTwice;
-    }
-    const Result<Page> page = read_page(pager, number);
-    if (!page.ok()) return page.status();
-    if (!page.value().is_table()) return depth == 0 ? kNotATable : kBadChild;
-    if (depth > 0 && page.value().cell_count == 0) return kEmptyChild;
-    const std::uint32_t usable = pager.usable_size();
-    PageNumber right = page.value().right_child;
-    const std::uint16_t count = page.value().cell_count;
-    for (std::uint16_t i = 0; i < count; ++i) {
-      const auto slot = reverse ? static_cast<std::uint16_t>(count - 1 - i) : i;
-      const Result<Cell> cell = read_cell(page.value(), slot, usable);
-      if (!cell.ok()) return cell.status();
-      if (page.value().is_leaf()) {
-        const std::int64_t rowid = cell.value().rowid;
-        if (last && (reverse ? rowid >= *last : rowid <= *last)) return kRowidOrder;
-        if ((upper.has_value() && rowid > *upper) || (lower.has_value() && rowid <= *lower)) {
-          return kKeyBound;
-        }
-        last = rowid;
-        if (from && (reverse ? rowid > *from : rowid < *from)) continue;
-        Result<std::string> payload = read_payload(pager, cell.value(), &overflow_budget);
-        if (!payload.ok()) return payload.status();
-        const Status visited = visit(rowid, payload.value());
-        if (!visited.ok()) return visited;
-        if (stopped()) return Status::Ok();
-      } else {
-        const std::int64_t key = cell.value().rowid;
-        if ((upper && key > *upper) || (lower && key < *lower)) return kKeyBound;
-        // The separator belongs to the left child's range. In reverse,
-        // visit (key, upper] first, then carry its left sibling to the
-        // next separator. At equality the entire right child is skipped.
-        if (reverse) {
-          if (!from || key < *from) {
-            const Status child = walk(right, depth + 1, key, upper);
-            if (!child.ok() || stopped()) return child;
-          }
-          right = cell.value().left_child;
-          upper = key;
-        } else {
-          if (!from || key >= *from) {
-            const Status child = walk(cell.value().left_child, depth + 1, lower, key);
-            if (!child.ok() || stopped()) return child;
-          }
-          lower = key;
-        }
-      }
-    }
-    if (!page.value().is_leaf()) {
-      return walk(right, depth + 1, lower, upper);
-    }
-    return Status::Ok();
-  }
-};
-
 struct IndexScan {
   Pager& pager;
   const std::function<Status(const std::string&)>& visit;
@@ -343,16 +272,145 @@ struct IndexScan {
 
 }  // namespace
 
+namespace {
+
+// Rows from a cursor to `visit` until it fails, sets *stop or the rows end.
+Status visit_rows(TableCursor& cursor, const std::function<Status(std::int64_t, std::string&)>& visit,
+                  const bool* stop) {
+  for (;;) {
+    const Result<bool> at = cursor.next();
+    if (!at.ok()) return at.status();
+    if (!at.value()) return Status::Ok();
+    const Status visited = visit(cursor.rowid(), cursor.payload());
+    if (!visited.ok()) return visited;
+    if (stop != nullptr && *stop) return Status::Ok();
+  }
+}
+
+}  // namespace
+
 Status scan_table(Pager& pager, PageNumber root,
                   const std::function<Status(std::int64_t, std::string&)>& visit) {
-  TableScan scan{pager, visit, Visited(pager.page_count()), pager.page_count(), std::nullopt, std::nullopt, nullptr};
-  return scan.walk(root, 0, std::nullopt, std::nullopt);
+  TableCursor cursor(pager, root, true, std::nullopt);
+  return visit_rows(cursor, visit, nullptr);
 }
 
 Status scan_table_from(Pager& pager, PageNumber root, std::int64_t first_rowid,
                        const std::function<Status(std::int64_t, std::string&)>& visit, const bool* stop, bool reverse) {
-  TableScan scan{pager, visit, Visited(pager.page_count()), pager.page_count(), std::nullopt, first_rowid, stop, reverse};
-  return scan.walk(root, 0, std::nullopt, std::nullopt);
+  TableCursor cursor(pager, root, !reverse, first_rowid);
+  return visit_rows(cursor, visit, stop);
+}
+
+TableCursor::TableCursor(Pager& pager, PageNumber root, bool forward, std::optional<std::int64_t> first_rowid,
+                         std::optional<std::int64_t> last_rowid)
+    : pager_(pager),
+      forward_(forward),
+      from_(first_rowid),
+      to_(last_rowid),
+      seen_(std::size_t{pager.page_count()} + 1, false),
+      overflow_budget_(pager.page_count()),
+      root_(root) {
+  path_.reserve(4);  // a table of millions of rows has 3 or 4 levels
+}
+
+Status TableCursor::push(PageNumber number, int depth, std::optional<std::int64_t> lower,
+                         std::optional<std::int64_t> upper) {
+  if (depth >= kMaxDepth) return kTooDeep;
+  if (number != 0 && number <= pager_.page_count()) {
+    if (seen_[number]) return kPageTwice;
+    seen_[number] = true;
+  }
+  Result<Page> page = read_page(pager_, number);
+  if (!page.ok()) return page.status();
+  if (!page.value().is_table()) return depth == 0 ? kNotATable : kBadChild;
+  if (depth > 0 && page.value().cell_count == 0) return kEmptyChild;
+  Level level;
+  level.page = std::move(page).value();
+  level.depth = depth;
+  level.lower = lower;
+  level.upper = upper;
+  level.right = level.page.right_child;
+  path_.push_back(std::move(level));
+  return Status::Ok();
+}
+
+Result<bool> TableCursor::fail(Status status) {
+  path_.clear();  // at the end
+  return status;
+}
+
+Result<bool> TableCursor::next() {
+  // A recursive walk unrolled: each level is a page whose cells are taken
+  // in scan order; an interior cell's child goes on top (skipped if before
+  // the first rowid), the right child replaces its page once its cells are
+  // taken.
+  if (!started_) {
+    started_ = true;
+    const Status entered = push(root_, 0, std::nullopt, std::nullopt);
+    if (!entered.ok()) return fail(entered);
+  }
+  const std::uint32_t usable = pager_.usable_size();
+  while (!path_.empty()) {
+    Level& level = path_.back();
+    const std::uint16_t count = level.page.cell_count;
+    if (level.done == count) {
+      const bool interior = !level.page.is_leaf();
+      const PageNumber right = level.right;
+      const int depth = level.depth + 1;
+      const std::optional<std::int64_t> lower = level.lower;
+      const std::optional<std::int64_t> upper = level.upper;
+      path_.pop_back();
+      if (interior) {
+        const Status entered = push(right, depth, lower, upper);
+        if (!entered.ok()) return fail(entered);
+      }
+      continue;
+    }
+    const auto slot = forward_ ? level.done : static_cast<std::uint16_t>(count - 1 - level.done);
+    ++level.done;
+    const Result<Cell> cell = read_cell(level.page, slot, usable);
+    if (!cell.ok()) return fail(cell.status());
+    if (level.page.is_leaf()) {
+      const std::int64_t rowid = cell.value().rowid;
+      if (last_ && (forward_ ? rowid <= *last_ : rowid >= *last_)) return fail(kRowidOrder);
+      if ((level.upper && rowid > *level.upper) || (level.lower && rowid <= *level.lower)) return fail(kKeyBound);
+      last_ = rowid;
+      if (from_ && (forward_ ? rowid < *from_ : rowid > *from_)) continue;
+      if (to_ && (forward_ ? rowid > *to_ : rowid < *to_)) {
+        path_.clear();  // past the last rowid: at the end
+        return false;
+      }
+      Result<std::string> payload = read_payload(pager_, cell.value(), &overflow_budget_);
+      if (!payload.ok()) return fail(payload.status());
+      rowid_ = rowid;
+      payload_ = std::move(payload).value();
+      return true;
+    }
+    const std::int64_t key = cell.value().rowid;
+    if ((level.upper && key > *level.upper) || (level.lower && key < *level.lower)) return fail(kKeyBound);
+    // The separator belongs to the left child's range. In reverse, walk
+    // (key, upper] first, then carry its left sibling to the next
+    // separator; at equality with the first rowid the right child is skipped.
+    const int depth = level.depth + 1;
+    if (forward_) {
+      const std::optional<std::int64_t> lower = level.lower;
+      level.lower = key;
+      if (!from_ || key >= *from_) {
+        const Status entered = push(cell.value().left_child, depth, lower, key);  // `level` may move
+        if (!entered.ok()) return fail(entered);
+      }
+    } else {
+      const PageNumber child = level.right;
+      const std::optional<std::int64_t> upper = level.upper;
+      level.right = cell.value().left_child;
+      level.upper = key;
+      if (!from_ || key < *from_) {
+        const Status entered = push(child, depth, key, upper);
+        if (!entered.ok()) return fail(entered);
+      }
+    }
+  }
+  return false;
 }
 
 Result<std::optional<std::string>> find_row(Pager& pager, PageNumber root, std::int64_t rowid) {

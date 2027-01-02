@@ -99,7 +99,9 @@ class CatalogBase final : public TableBase {
   }
 
   Result<std::optional<std::string>> get(std::string_view key) override;
-  Result<Rows> scan(const KeyRange& range, std::size_t max_rows) override;
+  Result<std::unique_ptr<BaseReader>> read(const KeyRange& range) override;
+  // Up to `max_rows` (> 0) live keys of `range`, in scan order (read's batches).
+  Result<Rows> scan(const KeyRange& range, std::size_t max_rows);
   Status begin_commit() override;
   Status apply(const StagedWrites& writes) override;
   void abandon() noexcept override;
