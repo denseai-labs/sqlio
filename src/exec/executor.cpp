@@ -233,10 +233,12 @@ class SeekStart {
   // after its start, no row and no evaluation.
   Result<bool> resolve_index(Access* access) const {
     const ResolvedIndex& index = t_.indexes[static_cast<std::size_t>(access->index.position)];
-    Result<bool> any = any_in(*index.table, *access->index.seek);
-    access->index.seek.reset();
+    Result<bool> any = any_in(*index.table, access->index.end->seek);
     if (!any.ok()) return any.status();
-    if (!any.value()) return false;
+    if (!any.value()) {
+      access->index.end.reset();
+      return false;
+    }
     const Status bounded = apply_end_bound(evaluator_, index.definition.key, &access->index);
     if (!bounded.ok()) return bounded;
     return !access->index.ranges.empty();
@@ -266,7 +268,7 @@ class Scanner {
       index_table_ = &t.indexes[static_cast<std::size_t>(access.index.position)];
       covering_ = access.index.covering;
       if (!access.index.ranges.empty()) range_ = access.index.ranges[0];
-      return;  // in index order: an ORDER BY is sorted (scan_order), a LIMIT keeps normal batches
+      return;  // its direction is its ranges'; a LIMIT keeps normal batches
     }
     range_ = rowid_range(access);
     if (access.reverse && limit > 0 && limit < static_cast<std::int64_t>(kBatch)) {

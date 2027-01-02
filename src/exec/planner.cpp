@@ -372,9 +372,9 @@ class Planner {
       range_prefixes.push_back(std::move(prefix));
     }
     if (second != nullptr && !keys.empty()) {
-      access.index.end = DeferredBound{second->values[0], second->op, second->comparison};
-      access.index.seek = first_seek(plan, index, keys[0], range_prefixes[0], first, start, desc, reverse);
-      access.index.prefixes = std::move(range_prefixes);
+      KeyRange seek = first_seek(plan, index, keys[0], range_prefixes[0], first, start, desc, reverse);
+      access.index.end = DeferredEnd{DeferredBound{second->values[0], second->op, second->comparison}, std::move(seek),
+                                     std::move(range_prefixes)};
     }
     if (access.index.ranges.empty()) access.empty = true;
     return access;
@@ -431,15 +431,15 @@ class Planner {
 
 Status apply_end_bound(Evaluator& evaluator, const std::vector<sqlite_format::KeyColumn>& key, IndexAccess* access) {
   if (!access->end) return Status::Ok();
-  const DeferredBound end = *access->end;
+  const DeferredEnd end = std::move(*access->end);
   access->end.reset();
-  Result<std::optional<Value>> v = probe_value(evaluator, end.value, end.comparison, false);
+  Result<std::optional<Value>> v = probe_value(evaluator, end.bound.value, end.bound.comparison, false);
   if (!v.ok()) return v.status();
   std::vector<KeyRange> ranges;
   if (v.value()) {  // a NULL end: no row (OP_IsNull)
     for (std::size_t r = 0; r < access->ranges.size(); ++r) {
       KeyRange range = access->ranges[r];
-      const std::string bound = bounded_key(access->prefixes[r], *v.value(), key);
+      const std::string bound = bounded_key(end.prefixes[r], *v.value(), key);
       if (range.reverse) {  // read backwards, the end is the smaller key
         range.start = bound;
       } else {
@@ -449,7 +449,6 @@ Status apply_end_bound(Evaluator& evaluator, const std::vector<sqlite_format::Ke
     }
   }
   access->ranges = std::move(ranges);
-  access->prefixes.clear();
   return Status::Ok();
 }
 

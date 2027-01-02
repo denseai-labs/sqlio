@@ -33,6 +33,20 @@ struct DeferredBound {
   sql::Comparison comparison;
 };
 
+// The end bound of an index path's ranges left to the seek (M6-5c-2):
+// SQLite evaluates it only once the first range's seek found an entry. The
+// scanner probes `seek`, the entries that seek may land on, the end's side
+// open (SQLite's OP_SeekGT/GE, or LT/LE backwards, past the NULLs when only
+// the end bounds a column that may hold them, bSeekPastNull); only if one
+// exists it applies `bound` (apply_end_bound), building each range's end
+// from its equality values in `prefixes` (the smaller key of a range read
+// backwards). The three go together.
+struct DeferredEnd {
+  DeferredBound bound;
+  KeyRange seek;
+  std::vector<std::vector<Value>> prefixes;
+};
+
 // An index path (M6-5c-1; ADR-0011 "Reads"): the key ranges of one index
 // that hold every row the WHERE can match (maybe more), in key order and
 // disjoint. The rows are read in index order: each range a scan of the
@@ -45,18 +59,8 @@ struct IndexAccess {
   // The index holds every column the statement reads: its entries are the
   // rows, the table not read.
   bool covering = false;
-  // When set, the ranges have no end yet (M6-5c-2): SQLite evaluates a
-  // range's end bound only after its seek found an entry. The scanner
-  // applies it (apply_end_bound) once the index has an entry at or after
-  // the first range's start. `prefixes` are the ranges' equality values, to
-  // build each end (the smaller key of a range read backwards).
-  std::optional<DeferredBound> end;
-  // With `end`: the entries the first range's seek may land on, the end's
-  // side open (SQLite's OP_SeekGT/GE, or LT/LE backwards, past the NULLs
-  // when only the end bounds a column that may hold them, bSeekPastNull);
-  // the end is evaluated only if one exists.
-  std::optional<KeyRange> seek;
-  std::vector<std::vector<Value>> prefixes;
+  // When set, the ranges have no end yet (M6-5c-2): see DeferredEnd.
+  std::optional<DeferredEnd> end;
 };
 
 struct Access {
