@@ -893,8 +893,38 @@ Status Database::drop(const catalog::CatalogEntry& entry) {
   if (entry.type == "index") return btree::drop_index_in_schema(*storage_.pager, entry.name);  // nothing if gone with its table
   const Result<std::shared_ptr<const schemadef::TableSchema>> schema = schema_of(entry.sql);
   if (!schema.ok()) return schema.status();
+  // drop_table_in_schema frees the table's index trees too, maybe before
+  // this commit reaches the indexes' own entries: their objects are marked
+  // dropped first, as the table's is, so that no reader of an older
+  // snapshot walks a freed page (M6-5b). Matched by root page, which only
+  // that index's tree has now; an index created in this commit has none.
+  const Result<std::vector<SchemaEntry>> rows = read_schema(*storage_.pager);
+  if (!rows.ok()) return rows.status();
+  std::vector<PageNumber> roots;
+  for (const SchemaEntry& row : rows.value()) {
+    if (row.type == "index" && schemadef::same_name(row.table_name, entry.name) && row.root_page > 0) {
+      roots.push_back(static_cast<PageNumber>(row.root_page));
+    }
+  }
+  if (!roots.empty()) {
+    std::vector<VersionedTable*> indexes;
+    {
+      std::lock_guard<std::mutex> guard(tables_mutex_);
+      for (const auto& object : tables_) {
+        const auto* base = dynamic_cast<const BtreeIndexBase*>(object.second->base());
+        if (base == nullptr || object.second->dropped()) continue;
+        if (std::find(roots.begin(), roots.end(), base->root()) != roots.end()) indexes.push_back(object.second.get());
+      }
+    }
+    dropped_now_.reserve(dropped_now_.size() + indexes.size());
+    for (VersionedTable* index : indexes) {
+      index->set_dropped();
+      dropped_now_.push_back(index);
+    }
+  }
   const Status dropped = btree::drop_table_in_schema(*storage_.pager, entry.name);
   if (!dropped.ok()) return dropped;
+  SQLIO_TEST_POINT("transaction.database.drop.table_freed");
   if (schema.value()->autoincrement) return delete_sequence_row(*storage_.pager, entry.name);
   return Status::Ok();
 }

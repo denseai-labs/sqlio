@@ -1,6 +1,7 @@
 #include "exec/executor.h"
 
 #include "catalog/catalog.h"
+#include "core/test_points.h"
 #include "schema/table_schema.h"
 #include "exec/planner.h"
 #include "format/compare.h"
@@ -677,6 +678,7 @@ bool has_unique_index(const TableRows& t) {
 // the file's order reversed (explicit indexes, the newest first, then the
 // automatic ones from the last).
 Status write_index_entries(const Context& c, const TableRows& t, const Row* old, const Row* row) {
+  SQLIO_TEST_POINT("exec.executor.write_index_entries");
   for (auto it = t.indexes.rbegin(); it != t.indexes.rend(); ++it) {
     const ResolvedIndex& index = *it;
     const IndexDefinition& def = index.definition;

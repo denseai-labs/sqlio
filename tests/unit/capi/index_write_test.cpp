@@ -16,6 +16,9 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <filesystem>
 #include <random>
 #include <string>
@@ -320,6 +323,110 @@ TEST(IndexedTableWriteTest, AnIndexDroppedByALaterCommitIsNotReopened) {
   EXPECT_EQ(message, "the index was dropped by a later commit");
   ASSERT_EQ(run(old, "ROLLBACK"), SQLIO_OK);
   sqlio_close(old);
+  sqlio_close(dropper);
+  OracleDb theirs(path);
+  EXPECT_EQ(theirs.integrity_check(), "ok");
+}
+
+// M6-5b: DROP TABLE and CREATE TABLE of the same name in one commit, whose
+// new automatic index takes the old one's name: a transaction of an older
+// snapshot that wrote the old table (so holds its index) never walks the
+// old index's freed pages, in any order of its statement's reads.
+TEST(IndexedTableWriteTest, AReplacedTableNeverExposesItsOldIndexPages) {
+  TempDir dir;
+  const std::string path = dir.file("replaced.db");
+  sqlio_db* old = nullptr;
+  sqlio_db* ddl = nullptr;
+  ASSERT_EQ(sqlio_open_v2(path.c_str(), &old, SQLIO_OPEN_READWRITE | SQLIO_OPEN_CREATE, nullptr), SQLIO_OK);
+  ASSERT_EQ(sqlio_open_v2(path.c_str(), &ddl, SQLIO_OPEN_READWRITE, nullptr), SQLIO_OK);
+  std::string rows = "CREATE TABLE t0(id INTEGER PRIMARY KEY, c0, c3 UNIQUE); CREATE INDEX t0_c0 ON t0(c0);";
+  for (int i = 1; i <= 100; ++i) {
+    rows += "INSERT INTO t0 VALUES (" + std::to_string(i) + ", " + std::to_string(i) + ", 'u" + std::to_string(i) + "');";
+  }
+  ASSERT_EQ(run(old, rows), SQLIO_OK);
+  ASSERT_EQ(run(old, "BEGIN; INSERT INTO t0 VALUES (500, 500, 'u500')"), SQLIO_OK);
+  std::string replace = "BEGIN; DROP TABLE t0; CREATE TABLE t0(id INTEGER PRIMARY KEY, c0, c1, c3 UNIQUE);";
+  for (int i = 1; i <= 100; ++i) replace += "INSERT INTO t0 VALUES (" + std::to_string(i) + ", 1, 2, 'x" + std::to_string(i) + "');";
+  ASSERT_EQ(run(ddl, replace + "COMMIT"), SQLIO_OK);  // reuses the freed pages
+  for (const char* statement : {"INSERT INTO t0 VALUES (600, 600, 'u1')", "INSERT INTO t0 VALUES (3, 1, 'x')",
+                                "UPDATE t0 SET c3 = 'u2' WHERE id = 500"}) {
+    std::string message;
+    const int rc = run(old, statement, &message);
+    EXPECT_EQ(rc, SQLIO_ABORT) << statement << ": " << message;
+  }
+  std::string message;  // its own row only: deleted, or refused, never a freed page
+  EXPECT_NE(run(old, "DELETE FROM t0 WHERE id = 500", &message) & 0xff, SQLIO_CORRUPT) << message;
+  ASSERT_EQ(run(old, "ROLLBACK"), SQLIO_OK);
+  sqlio_close(old);
+  sqlio_close(ddl);
+  OracleDb theirs(path);
+  EXPECT_EQ(theirs.integrity_check(), "ok");
+}
+
+// M6-5b (found by the SQL histories under ASan): a commit dropping a table
+// frees its index trees while a writer of an older snapshot, past the
+// table's checks, is about to write the indexes. The indexes are marked
+// dropped before their pages go, so the writer fails with SNAPSHOT_TOO_OLD
+// instead of walking a freed page (CORRUPT, "not a b-tree page").
+TEST(IndexedTableWriteTest, AWriterNeverWalksAnIndexAConcurrentDropFreed) {
+  if (!sqlio::test_points::enabled()) GTEST_SKIP() << "test points are compiled out";
+  TempDir dir;
+  const std::string path = dir.file("window.db");
+  sqlio_db* writer = nullptr;
+  sqlio_db* dropper = nullptr;
+  ASSERT_EQ(sqlio_open_v2(path.c_str(), &writer, SQLIO_OPEN_READWRITE | SQLIO_OPEN_CREATE, nullptr), SQLIO_OK);
+  ASSERT_EQ(sqlio_open_v2(path.c_str(), &dropper, SQLIO_OPEN_READWRITE, nullptr), SQLIO_OK);
+  // t0_i sorts after t0: the commit reaches the table's entry first, whose
+  // drop frees every index tree of the table (entries go in name order),
+  // and it is the only index, so the writer's unique check reads it.
+  std::string rows = "CREATE TABLE t0(id INTEGER PRIMARY KEY, c3); CREATE UNIQUE INDEX t0_i ON t0(c3);";
+  for (int i = 1; i <= 300; ++i) rows += "INSERT INTO t0 VALUES (" + std::to_string(i) + ", 'u" + std::to_string(i) + "');";
+  ASSERT_EQ(run(writer, rows), SQLIO_OK);
+  ASSERT_EQ(run(writer, "BEGIN; INSERT INTO t0 VALUES (500, 'u500')"), SQLIO_OK);  // holds the index
+
+  std::mutex mutex;
+  std::condition_variable changed;
+  bool at_indexes = false, freed = false, written = false;
+  const std::thread::id writer_thread_holder{};
+  std::atomic<std::thread::id> writer_thread{writer_thread_holder};
+  const auto wait_for = [&](const bool& flag) {
+    std::unique_lock<std::mutex> lock(mutex);
+    return changed.wait_for(lock, std::chrono::seconds(10), [&] { return flag; });
+  };
+  const auto set = [&](bool& flag) {
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      flag = true;
+    }
+    changed.notify_all();
+  };
+  std::atomic<bool> writer_waited{false}, commit_waited{false};  // neither wait timed out
+  sqlio::test_points::ScopedHandler before_indexes("exec.executor.write_index_entries", [&] {
+    if (std::this_thread::get_id() != writer_thread.load() || at_indexes) return;
+    set(at_indexes);
+    writer_waited = wait_for(freed);  // the drop's pages are gone now
+  });
+  sqlio::test_points::ScopedHandler after_free("transaction.database.drop.table_freed", [&] {
+    set(freed);
+    commit_waited = wait_for(written);  // the writer reads the indexes inside this window
+  });
+  int rc = SQLIO_OK;
+  std::string message;
+  std::thread thread([&] {
+    writer_thread.store(std::this_thread::get_id());
+    rc = run(writer, "INSERT INTO t0 VALUES (600, 'u600')", &message);
+    set(written);
+  });
+  // No ASSERT before the join: the thread must never outlive the test.
+  EXPECT_TRUE(wait_for(at_indexes));
+  EXPECT_EQ(run(dropper, "DROP TABLE t0"), SQLIO_OK);
+  thread.join();
+  EXPECT_TRUE(writer_waited.load()) << "the writer ran before the pages were freed";
+  EXPECT_TRUE(commit_waited.load()) << "the commit went on before the writer read the index";
+  EXPECT_NE(rc & 0xff, SQLIO_CORRUPT) << message;
+  EXPECT_EQ(rc, SQLIO_ABORT) << message;
+  (void)run(writer, "ROLLBACK");
+  sqlio_close(writer);
   sqlio_close(dropper);
   OracleDb theirs(path);
   EXPECT_EQ(theirs.integrity_check(), "ok");
