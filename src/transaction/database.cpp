@@ -173,7 +173,7 @@ Status Database::resolve_indexes(Transaction& txn, const TableBase* base, Resolv
     const Result<std::optional<catalog::CatalogEntry>> found = find_in_catalog(txn, *catalog_, name);
     if (!found.ok()) return found.status();
     if (!found.value() || found.value()->type != "index") return kIndexNotInCatalog;
-    catalog::CatalogEntry entry = std::move(*found.value());
+    catalog::CatalogEntry entry = *found.value();
     if (entry.root_page == 0) entry.root_page = catalog_->created_root(entry.object_id).value_or(0);
     Result<IndexDefinition> definition = index_definition(table.value(), *resolved->schema, entry.name, entry.sql);
     if (!definition.ok()) {  // a file sqlio does not write anyway (classify_file)
