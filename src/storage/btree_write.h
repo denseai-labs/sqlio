@@ -21,6 +21,7 @@
 #include "core/result.h"
 #include "format/compare.h"
 #include "format/sqlite_codec.h"
+#include "storage/btree.h"
 #include "storage/pager.h"
 #include "storage/schema.h"
 
@@ -82,13 +83,54 @@ Result<std::optional<std::vector<sqlite_format::Value>>> index_entry_near(
     Pager& pager, PageNumber root, const std::vector<sqlite_format::Value>& probe,
     const std::vector<sqlite_format::KeyColumn>& columns, IndexSeek seek);
 
-// The entry nearest a point given as a predicate (M6-5c-2: a scan from a
-// bound that may be no entry's key, such as a prefix's end): `past` holds
-// for no entry before one it holds for; forward, the first entry it holds
-// for, else the last it does not. nullopt if there is none.
-Result<std::optional<std::vector<sqlite_format::Value>>> index_entry_where(
-    Pager& pager, PageNumber root, bool forward,
-    const std::function<bool(const std::vector<sqlite_format::Value>&)>& past);
+// A walk over the entries of an index b-tree in key order, forwards or
+// backwards (M6-5g): positioned by one descent, then moved from entry to
+// entry along its path. An index b-tree keeps entries in its interior cells
+// too: forwards, a child's subtree comes before the interior cell after it,
+// then the next child's subtree (the mirror backwards). Each entry is
+// decoded once, from its page's cell.
+//
+// Ownership and lifetime: the path holds its pages (shared, immutable
+// copies), so they stay valid whatever the pager's cache does; but the tree
+// must not change while the cursor is used, so a cursor lives within one
+// scan call of its caller, under the caller's latch (commits change and
+// free pages between scans), and is never kept across calls. It keeps the
+// checks of the other readers: an index page everywhere (CORRUPT
+// otherwise), no interior page without cells, at most kMaxDepth levels.
+// Invariant: after a call that returned true it is on an entry (entry()),
+// after one that returned false it is at the end.
+class IndexCursor {
+ public:
+  IndexCursor(Pager& pager, PageNumber root, bool forward) : pager_(pager), root_(root), forward_(forward) {}
+
+  // Positions on the first entry `past` holds for (forwards), or the last it
+  // does not (backwards); `past` must hold for no entry before one it holds
+  // for. false: there is none.
+  Result<bool> seek(const std::function<bool(const std::vector<sqlite_format::Value>&)>& past);
+  // The next entry in the cursor's direction; false: the end.
+  Result<bool> next();
+  const std::vector<sqlite_format::Value>& entry() const noexcept { return entry_; }
+
+ private:
+  // A page on the path and a position on it: on the last level, the cell of
+  // the current entry (a leaf's, or an interior page's own entry); above it,
+  // the child being walked (cell_count: the right child).
+  struct Level {
+    Page page;
+    std::uint16_t position = 0;
+  };
+  Result<Page> index_page(PageNumber number) const;
+  Result<PageNumber> child(const Page& page, std::uint16_t position) const;
+  Result<bool> load_entry();
+  Result<bool> descend_to_edge(PageNumber number);
+  Result<bool> climb();
+
+  Pager& pager_;
+  PageNumber root_;
+  bool forward_;
+  std::vector<Level> path_;
+  std::vector<sqlite_format::Value> entry_;
+};
 
 // The first entry >= `probe` (which may be a prefix), or nullopt.
 Result<std::optional<std::vector<sqlite_format::Value>>> first_index_entry_at_or_after(

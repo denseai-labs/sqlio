@@ -688,60 +688,138 @@ Result<bool> delete_index_entry(Pager& pager, PageNumber root, const std::vector
   return true;
 }
 
-namespace {
+Result<Page> IndexCursor::index_page(PageNumber number) const {
+  Result<Page> page = read_page(pager_, number);
+  if (!page.ok()) return page.status();
+  if (page.value().is_table()) return kNotAnIndex;
+  if (!page.value().is_leaf() && page.value().cell_count == 0) return kEmptyInterior;
+  return page;
+}
 
-// The entry nearest a point: the first entry `past` holds for (forward),
-// or the last it does not (backwards); `past` holds for no entry before
-// one it holds for. Walk down remembering the nearest interior entry on the
-// wanted side seen so far; the answer is the nearest leaf entry, or that
-// interior entry.
-Result<std::optional<std::vector<Value>>> entry_near(Pager& pager, PageNumber root, bool forward,
-                                                     const std::function<bool(const std::vector<Value>&)>& past) {
-  std::optional<Bytes> candidate;
-  PageNumber number = root;
-  for (int depth = 0;; ++depth) {
-    if (depth >= kMaxDepth) return kTooDeep;
-    Result<Node> loaded = load(pager, number);
-    if (!loaded.ok()) return loaded.status();
-    const Node& node = loaded.value();
-    if (!node.index) return kNotAnIndex;
+Result<PageNumber> IndexCursor::child(const Page& page, std::uint16_t position) const {
+  if (position >= page.cell_count) return page.right_child;
+  const Result<Cell> cell = read_cell(page, position, pager_.usable_size());
+  if (!cell.ok()) return cell.status();
+  return cell.value().left_child;
+}
+
+// The entry of the last level's cell, decoded.
+Result<bool> IndexCursor::load_entry() {
+  const Level& at = path_.back();
+  const Result<Cell> cell = read_cell(at.page, at.position, pager_.usable_size());
+  if (!cell.ok()) return cell.status();
+  const Result<std::string> payload = read_payload(pager_, cell.value());
+  if (!payload.ok()) return payload.status();
+  Result<std::vector<Value>> entry = sqlite_format::decode_record(
+      reinterpret_cast<const std::uint8_t*>(payload.value().data()), payload.value().size());
+  if (!entry.ok()) return entry.status();
+  entry_ = std::move(entry).value();
+  return true;
+}
+
+// Down the subtree at `number` to its first entry (forwards) or last
+// (backwards).
+Result<bool> IndexCursor::descend_to_edge(PageNumber number) {
+  for (;;) {
+    if (path_.size() >= static_cast<std::size_t>(kMaxDepth)) return kTooDeep;
+    Result<Page> page = index_page(number);
+    if (!page.ok()) return page.status();
+    const std::uint16_t cells = page.value().cell_count;
+    if (page.value().is_leaf()) {
+      if (cells == 0) {  // only an empty root: no entry
+        path_.clear();
+        return false;
+      }
+      path_.push_back(Level{std::move(page).value(), static_cast<std::uint16_t>(forward_ ? 0 : cells - 1)});
+      return load_entry();
+    }
+    const std::uint16_t walk = forward_ ? 0 : cells;
+    Result<PageNumber> below = child(page.value(), walk);
+    if (!below.ok()) return below.status();
+    path_.push_back(Level{std::move(page).value(), walk});
+    number = below.value();
+  }
+}
+
+// The last level is done: up to the nearest interior entry in the
+// direction, or the end.
+Result<bool> IndexCursor::climb() {
+  path_.pop_back();
+  while (!path_.empty()) {
+    Level& up = path_.back();
+    if (forward_ && up.position < up.page.cell_count) return load_entry();  // the cell after the child walked
+    if (!forward_ && up.position > 0) {
+      --up.position;  // the cell before the child walked
+      return load_entry();
+    }
+    path_.pop_back();
+  }
+  return false;
+}
+
+Result<bool> IndexCursor::seek(const std::function<bool(const std::vector<Value>&)>& past) {
+  path_.clear();
+  PageNumber number = root_;
+  for (;;) {
+    if (path_.size() >= static_cast<std::size_t>(kMaxDepth)) return kTooDeep;
+    Result<Page> page = index_page(number);
+    if (!page.ok()) return page.status();
     // lo: the first cell whose entry is past the point.
-    std::size_t lo = 0;
-    std::size_t hi = node.cells.size();
+    std::uint16_t lo = 0;
+    std::uint16_t hi = page.value().cell_count;
     while (lo < hi) {
-      const std::size_t mid = lo + (hi - lo) / 2;
-      const Result<std::vector<Value>> key =
-          cell_entry(pager, node.leaf ? node.cells[mid] : rest_of(node.cells[mid]));
-      if (!key.ok()) return key.status();
-      if (!past(key.value())) {
-        lo = mid + 1;
+      const std::uint16_t mid = static_cast<std::uint16_t>(lo + (hi - lo) / 2);
+      path_.push_back(Level{page.value(), mid});
+      const Result<bool> loaded = load_entry();
+      path_.pop_back();
+      if (!loaded.ok()) return loaded.status();
+      if (!past(entry_)) {
+        lo = static_cast<std::uint16_t>(mid + 1);
       } else {
         hi = mid;
       }
     }
-    if (node.leaf) {
-      const Bytes* found = nullptr;
-      if (forward) {
-        found = lo < node.cells.size() ? &node.cells[lo] : nullptr;
-      } else {
-        found = lo > 0 ? &node.cells[lo - 1] : nullptr;
+    const std::uint16_t cells = page.value().cell_count;
+    if (page.value().is_leaf()) {
+      if (forward_ && lo < cells) {
+        path_.push_back(Level{std::move(page).value(), lo});
+        return load_entry();
       }
-      if (found == nullptr) found = candidate ? &*candidate : nullptr;
-      if (found == nullptr) return std::optional<std::vector<Value>>();
-      const Result<std::vector<Value>> key = cell_entry(pager, *found);
-      if (!key.ok()) return key.status();
-      return std::optional<std::vector<Value>>(key.value());
+      if (!forward_ && lo > 0) {
+        path_.push_back(Level{std::move(page).value(), static_cast<std::uint16_t>(lo - 1)});
+        return load_entry();
+      }
+      path_.push_back(Level{std::move(page).value(), 0});
+      return climb();
     }
-    if (forward) {
-      if (lo < node.cells.size()) candidate = rest_of(node.cells[lo]);
-    } else if (lo > 0) {
-      candidate = rest_of(node.cells[lo - 1]);
-    }
-    number = lo < node.cells.size() ? cell_left_child(node.cells[lo]) : node.right_child;
+    Result<PageNumber> below = child(page.value(), lo);
+    if (!below.ok()) return below.status();
+    path_.push_back(Level{std::move(page).value(), lo});
+    number = below.value();
   }
 }
 
-}  // namespace
+Result<bool> IndexCursor::next() {
+  if (path_.empty()) return false;
+  Level& at = path_.back();
+  if (at.page.is_leaf()) {
+    if (forward_ && at.position + 1 < at.page.cell_count) {
+      ++at.position;
+      return load_entry();
+    }
+    if (!forward_ && at.position > 0) {
+      --at.position;
+      return load_entry();
+    }
+    return climb();
+  }
+  // On an interior entry: into the child after it (forwards: its next
+  // child; backwards: its own left child), to that subtree's edge.
+  if (forward_) ++at.position;
+  Result<PageNumber> below = child(at.page, at.position);
+  if (!below.ok()) return below.status();
+  return descend_to_edge(below.value());
+}
 
 Result<std::optional<std::vector<Value>>> index_entry_near(Pager& pager, PageNumber root,
                                                             const std::vector<Value>& probe,
@@ -752,16 +830,15 @@ Result<std::optional<std::vector<Value>>> index_entry_near(Pager& pager, PageNum
   const bool forward = seek == IndexSeek::kAtOrAfter || seek == IndexSeek::kAfter;
   const bool strict = seek == IndexSeek::kAfter;
   const bool after_all = !forward && probe.empty();
-  return entry_near(pager, root, forward, [&](const std::vector<Value>& key) {
+  IndexCursor cursor(pager, root, forward);
+  Result<bool> found = cursor.seek([&](const std::vector<Value>& key) {
     if (after_all) return false;
     const int c = sqlite_format::compare_keys(key, probe, columns);
     return strict ? c > 0 : c >= 0;
   });
-}
-
-Result<std::optional<std::vector<Value>>> index_entry_where(
-    Pager& pager, PageNumber root, bool forward, const std::function<bool(const std::vector<Value>&)>& past) {
-  return entry_near(pager, root, forward, past);
+  if (!found.ok()) return found.status();
+  if (!found.value()) return std::optional<std::vector<Value>>();
+  return std::optional<std::vector<Value>>(cursor.entry());
 }
 
 Result<std::optional<std::vector<Value>>> first_index_entry_at_or_after(

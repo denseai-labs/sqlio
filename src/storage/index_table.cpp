@@ -47,29 +47,37 @@ Result<std::optional<std::string>> BtreeIndexBase::get(std::string_view key) {
 Result<TableBase::Rows> BtreeIndexBase::scan(const KeyRange& range, std::size_t max_rows) {
   Rows result;
   if (definition_.root == 0) return result;  // created, not committed yet
-  std::vector<Value> probe;  // empty: before every entry
-  btree::IndexSeek seek = range.reverse ? btree::IndexSeek::kBefore : btree::IndexSeek::kAtOrAfter;
+  // One descent to the first entry, then the cursor walks on (M6-5g); it
+  // lives within this call, under the caller's latch.
+  btree::IndexCursor cursor(pager_, definition_.root, !range.reverse);
   const std::optional<std::string>& from = range.reverse ? range.end : range.start;
-  // The scan's first entry is found comparing keys with its bound (M6-5c-2):
-  // the bound may be no entry's key (a prefix's end), which may not decode,
-  // or even decode as another. Forward, the first entry at or after the
-  // start (after it, exclusive); backwards, the last before the end.
-  const bool from_bound = from.has_value();
-  const auto past = [&](const std::vector<Value>& e) {
-    const std::string key = index_key_of(definition_, e);
-    if (range.reverse) return !(key < *from);
-    return range.start_inclusive ? key >= *from : key > *from;
-  };
-  bool first = true;  // (no bound: an empty probe, before every entry forward, after every one in reverse)
+  Result<bool> at = false;
+  if (!from) {  // from the first entry, or the last
+    at = cursor.seek([&](const std::vector<Value>&) { return !range.reverse; });
+  } else {
+    // A bound that is an encoding of values is compared as values; one that
+    // is not (a prefix's end, which may not decode, or decode as another
+    // key, M6-5c-2) as keys, each entry probed encoded.
+    Result<std::vector<Value>> probe = sqlite_format::decode_index_key(*from, definition_.key);
+    const bool exact = probe.ok() && sqlite_format::encode_index_key(probe.value(), definition_.key) == *from;
+    const bool strict = !range.reverse && !range.start_inclusive;  // backwards the end is exclusive: >= is past
+    if (exact) {
+      at = cursor.seek([&](const std::vector<Value>& e) {
+        const int c = sqlite_format::compare_keys(e, probe.value(), definition_.key);
+        return strict ? c > 0 : c >= 0;
+      });
+    } else {
+      at = cursor.seek([&](const std::vector<Value>& e) {
+        const std::string key = index_key_of(definition_, e);
+        return strict ? key > *from : key >= *from;
+      });
+    }
+  }
   for (;;) {
-    Result<std::optional<std::vector<Value>>> entry =
-        first && from_bound ? btree::index_entry_where(pager_, definition_.root, !range.reverse, past)
-                            : btree::index_entry_near(pager_, definition_.root, probe, definition_.key, seek);
-    first = false;
-    if (!entry.ok()) return entry.status();
-    if (!entry.value()) return result;
+    if (!at.ok()) return at.status();
+    if (!at.value()) return result;
     SQLIO_TEST_POINT("storage.index_table.scan.entry");
-    std::string key = index_key_of(definition_, *entry.value());
+    std::string key = index_key_of(definition_, cursor.entry());
     if (range.reverse) {
       if (range.start && (range.start_inclusive ? key < *range.start : key <= *range.start)) return result;
     } else if (range.end && key >= *range.end) {
@@ -79,9 +87,8 @@ Result<TableBase::Rows> BtreeIndexBase::scan(const KeyRange& range, std::size_t 
       result.more = true;
       return result;
     }
-    result.rows.emplace_back(std::move(key), sqlite_format::encode_record(*entry.value(), schema_format_));
-    probe = std::move(*entry.value());
-    seek = range.reverse ? btree::IndexSeek::kBefore : btree::IndexSeek::kAfter;
+    result.rows.emplace_back(std::move(key), sqlite_format::encode_record(cursor.entry(), schema_format_));
+    at = cursor.next();
   }
 }
 

@@ -101,12 +101,13 @@ SqlDifferential::SqlDifferential() {
 }
 
 SqlDifferential::SqlDifferential(const std::string& directory) {
-  const std::string theirs = directory + "/sqlite.db";
-  if (sqlite3_open(theirs.c_str(), &sqlite_) != SQLITE_OK) throw std::runtime_error("sqlite3_open failed");
+  sqlite_path_ = directory + "/sqlite.db";
+  if (sqlite3_open(sqlite_path_.c_str(), &sqlite_) != SQLITE_OK) throw std::runtime_error("sqlite3_open failed");
   vfs_ = std::make_unique<OsVfs>();
+  sqlio_path_ = directory + "/sqlio.db";
   StorageOptions create;
   create.create = true;
-  sqlio::Result<std::unique_ptr<Database>> opened = Database::open(*vfs_, directory + "/sqlio.db", create);
+  sqlio::Result<std::unique_ptr<Database>> opened = Database::open(*vfs_, sqlio_path_, create);
   if (!opened.ok()) throw std::runtime_error("Database::open failed: " + opened.status().to_string());
   db_ = std::move(opened).value();
   session_ = std::make_unique<api::Session>(*db_);
@@ -115,6 +116,18 @@ SqlDifferential::SqlDifferential(const std::string& directory) {
 void SqlDifferential::close_sqlio() {
   session_.reset();
   db_.reset();
+}
+
+void SqlDifferential::reopen() {
+  if (sqlio_path_.empty()) throw std::runtime_error("reopen: in-memory databases");
+  sqlite3_close(sqlite_);
+  sqlite_ = nullptr;
+  if (sqlite3_open(sqlite_path_.c_str(), &sqlite_) != SQLITE_OK) throw std::runtime_error("sqlite3_open failed");
+  close_sqlio();
+  sqlio::Result<std::unique_ptr<Database>> opened = Database::open(*vfs_, sqlio_path_, StorageOptions());
+  if (!opened.ok()) throw std::runtime_error("Database::open failed: " + opened.status().to_string());
+  db_ = std::move(opened).value();
+  session_ = std::make_unique<api::Session>(*db_);
 }
 
 SqlDifferential::~SqlDifferential() {

@@ -91,9 +91,15 @@ class SqlDifferential {
   // Closes sqlio's database (an open transaction rolls back); then its
   // file is SQLite's to open. The SQLite connection stays.
   void close_sqlio();
+  // Closes both connections and opens the files again (files only): nothing
+  // of sqlio's database is left in memory, its rows are read from its
+  // b-trees (M6-5g); both connections' counts start again.
+  void reopen();
   sqlite3* sqlite() const { return sqlite_; }
 
  private:
+  std::string sqlite_path_;  // the files, when there are some
+  std::string sqlio_path_;
   sqlite3* sqlite_ = nullptr;
   std::unique_ptr<Vfs> vfs_;
   std::unique_ptr<Database> db_;

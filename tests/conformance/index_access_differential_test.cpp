@@ -5,10 +5,12 @@
 // engine reads (sql_differential.h).
 
 #include "conformance/sql_differential.h"
+#include "support/sqlite_oracle.h"
 
 #include <gtest/gtest.h>
 
 #include <string>
+#include <vector>
 
 namespace sqlio {
 namespace conformance {
@@ -466,6 +468,60 @@ TEST(IndexAccessDifferentialTest, ABackwardsRangeStartsAtItsEnd) {
            "BEGIN; DELETE FROM w WHERE k IN (5, 7, 151); SELECT id FROM w WHERE k BETWEEN 1 AND 10 ORDER BY k DESC;"
            "SELECT id FROM w WHERE k IN (3, 7, 150, 151, 152) ORDER BY k DESC; ROLLBACK;";
   same(d, reads);
+}
+
+// An index read across its pages (M6-5g: one descent, then the cursor
+// walks on): trees three and four levels deep, whose interior cells hold
+// entries too (forwards a child's subtree, then the interior entry after
+// it), keys long enough to spill to overflow pages, DESC, NOCASE and RTRIM
+// keys, a prefix's run over many pages, in both directions, from the first
+// entry, from bounds between entries and exactly on them, and from a
+// prefix's end.
+TEST(IndexAccessDifferentialTest, AnIndexIsReadInOrderAcrossItsPages) {
+  // Files, reopened after the load: the rows come from the b-trees alone,
+  // no version of them left in memory.
+  const test_support::TempDir dir;
+  SqlDifferential d(dir.path().string());
+  same(d, "CREATE TABLE d(id INTEGER PRIMARY KEY, p INTEGER, k TEXT, n TEXT COLLATE NOCASE, r TEXT COLLATE RTRIM);"
+          "CREATE INDEX d_k ON d(k); CREATE INDEX d_kd ON d(k DESC); CREATE INDEX d_pk ON d(p, k);"
+          "CREATE INDEX d_n ON d(n); CREATE INDEX d_r ON d(r);");
+  const auto number_of = [](int i) {
+    const std::string n = std::to_string((i * 7919) % 20011);
+    return std::string(5 - n.size(), '0') + n;
+  };
+  // Every 97th key spills to overflow pages (past the ~1000 bytes an index
+  // keeps on a 4096-byte page).
+  const auto key_of = [&](int i) {
+    return "x" + number_of(i) + std::string(i % 97 == 0 ? 1500 : 280, static_cast<char>('a' + i % 26));
+  };
+  std::string rows = "BEGIN;";
+  for (int i = 1; i <= 2000; ++i) {
+    const std::string number = number_of(i);
+    const std::string n = (i % 2 == 0 ? "AbC" : "aBc") + number + std::string(200, 'q');
+    const std::string r = "r" + number + std::string(static_cast<std::size_t>(i % 3), ' ') + std::string(150, 'z');
+    rows += "INSERT INTO d VALUES (" + std::to_string(i) + ", " + std::to_string(i % 5) + ", '" + key_of(i) + "', '" +
+            n + "', '" + r + "');";
+  }
+  same(d, rows + "COMMIT;");
+  d.reopen();
+  same(d, "SELECT id FROM d ORDER BY k; SELECT id FROM d ORDER BY k DESC;"
+          "SELECT id FROM d WHERE k > 'x10000' ORDER BY k LIMIT 300; SELECT id FROM d WHERE k < 'x10000' ORDER BY k DESC LIMIT 300;"
+          "SELECT id FROM d WHERE k >= 'x05000' AND k < 'x06000' ORDER BY k;"
+          "SELECT id FROM d WHERE k >= 'x05000' AND k < 'x06000' ORDER BY k DESC;"
+          "SELECT id FROM d WHERE p = 3 ORDER BY k; SELECT id FROM d WHERE p = 3 ORDER BY k DESC;"
+          "SELECT id FROM d WHERE p IN (1, 4) ORDER BY p DESC, k DESC; SELECT id FROM d WHERE p = 2 AND k > 'x10000' ORDER BY k DESC;"
+          "SELECT id FROM d WHERE n >= 'abc1' ORDER BY n LIMIT 200; SELECT id FROM d WHERE n < 'ABC1' ORDER BY n DESC LIMIT 200;"
+          "SELECT id FROM d WHERE r > 'r1' ORDER BY r; SELECT id FROM d WHERE r < 'r1' ORDER BY r DESC;");
+  // Bounds between entries, and exactly on entries (overflowing ones too),
+  // each side, each direction.
+  std::vector<std::string> bounds = {"x00007", "x07919", "x15838", "x20010"};
+  for (const int i : {2, 97, 194, 1000, 1999}) bounds.push_back(key_of(i));
+  for (const std::string& bound : bounds) {
+    same(d, "SELECT id FROM d WHERE k > '" + bound + "' ORDER BY k LIMIT 40;"
+            "SELECT id FROM d WHERE k >= '" + bound + "' ORDER BY k LIMIT 40;"
+            "SELECT id FROM d WHERE k < '" + bound + "' ORDER BY k DESC LIMIT 40;"
+            "SELECT id FROM d WHERE k <= '" + bound + "' ORDER BY k DESC LIMIT 40;");
+  }
 }
 
 // With no usable term, a SELECT reads a narrower covering index instead of
