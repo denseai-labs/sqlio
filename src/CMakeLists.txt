@@ -19,6 +19,7 @@ add_library(sqlio
   storage/index_table.cpp
   storage/rowid.cpp
   storage/schema.cpp
+  storage/index_definition_cache.cpp
   format/compare.cpp
   format/index_key.cpp
   format/wal_format.cpp

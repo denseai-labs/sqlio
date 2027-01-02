@@ -13,6 +13,7 @@
 #include "core/result.h"
 #include "sql/ast.h"
 #include "sql/binder.h"
+#include "storage/index_definition_cache.h"
 #include "storage/schema.h"
 #include "storage/durable_table.h"
 #include "storage/index_table.h"
@@ -207,6 +208,10 @@ class Database final : private catalog::CatalogFiles {
   static constexpr std::size_t kMaxCachedSchemaText = 4 * 1024 * 1024;
   std::size_t cached_schemas() const;
   std::size_t cached_schema_text() const;
+  // The parsed index definitions kept (M6-5g, IndexDefinitionCache), and
+  // how many were parsed and offered to it. For tests.
+  std::size_t cached_index_definitions() const;
+  std::size_t index_definitions_parsed() const;
 
   // A checkpoint, between commits.
   Result<CheckpointResult> checkpoint(CheckpointMode mode);
@@ -321,6 +326,7 @@ class Database final : private catalog::CatalogFiles {
   std::map<std::string, CachedSchema> schemas_;  // by CREATE TABLE text
   std::list<const std::string*> schemas_lru_;    // keys of schemas_, most recently used first
   std::size_t schemas_text_ = 0;                 // bytes of the keys
+  IndexDefinitionCache index_definitions_;       // what resolve_indexes parsed, by its source
   std::atomic<bool> closed_{false};
   std::atomic<std::uint64_t> commits_since_gc_{0};
   std::atomic<bool> gc_running_{false};

@@ -1178,6 +1178,45 @@ TEST(SessionTest, BufferedRowsAndBoundValuesAreLimited) {
   EXPECT_EQ(run(v, "SELECT * FROM t WHERE id = 1").detail(), StatusDetail::kTooBig) << "through *";
 }
 
+// An index's definition is parsed once (M6-5g, IndexDefinitionCache):
+// statements on an indexed table, in many transactions, find it kept; an
+// index created again under its name is parsed anew.
+TEST(SessionTest, AnIndexDefinitionIsParsedOnce) {
+  MemoryVfs vfs;
+  StorageOptions create;
+  create.create = true;
+  std::unique_ptr<Database> db = std::move(Database::open(vfs, "indexes.db", create)).value();
+  Session session(*db);
+  const auto run = [&](const std::string& sql) {
+    Result<std::unique_ptr<Statement>> st = session.prepare(sql);
+    if (!st.ok()) return st.status();
+    for (;;) {
+      const Result<bool> row = st.value()->step();
+      if (!row.ok()) return row.status();
+      if (!row.value()) return Status::Ok();
+    }
+  };
+  ASSERT_TRUE(run("CREATE TABLE t(id INTEGER PRIMARY KEY, a UNIQUE, b)").ok());
+  ASSERT_TRUE(run("CREATE INDEX t_b ON t(b)").ok());
+  EXPECT_LE(db->cached_index_definitions(), 2u) << "as the DDL resolved the table";
+  const std::size_t parsed_by_ddl = db->index_definitions_parsed();
+  EXPECT_LE(parsed_by_ddl, 2u);
+  for (int i = 0; i < 50; ++i) {
+    const std::string n = std::to_string(i);
+    ASSERT_TRUE(run("INSERT INTO t VALUES (" + n + ", " + n + ", " + n + ")").ok());
+    ASSERT_TRUE(run("SELECT id FROM t WHERE b = " + n).ok());
+  }
+  EXPECT_EQ(db->cached_index_definitions(), 2u) << "sqlite_autoindex_t_1 and t_b";
+  EXPECT_EQ(db->index_definitions_parsed(), 2u) << "each parsed once";
+  ASSERT_TRUE(run("DROP INDEX t_b").ok());
+  ASSERT_TRUE(run("CREATE INDEX t_b ON t(a, b)").ok());
+  ASSERT_TRUE(run("SELECT id FROM t WHERE a = 1").ok());
+  EXPECT_EQ(db->cached_index_definitions(), 3u) << "the new t_b, of other text";
+  ASSERT_TRUE(run("SELECT id FROM t WHERE a = 2").ok());
+  EXPECT_EQ(db->cached_index_definitions(), 3u);
+  EXPECT_EQ(db->index_definitions_parsed(), 3u);
+}
+
 // The parsed table definitions are kept within a bound (M4.5-7): by count
 // and by bytes of CREATE TABLE text, the least recently used dropped
 // first. A table whose definition was dropped is read as before (parsed

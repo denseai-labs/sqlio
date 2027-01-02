@@ -163,29 +163,40 @@ Status Database::resolve_indexes(Transaction& txn, const TableBase* base, Resolv
   if (resolved->entry.indexes.empty()) return Status::Ok();
   const auto* table_base = dynamic_cast<const BtreeTableBase*>(base);
   const bool writable = table_base == nullptr || table_base->writable();
-  Result<TableDefinition> table = definition_of(*resolved->schema, schema_format_ >= 4);
-  if (!table.ok()) {
-    resolved->write_status = kUnmatchedIndexes;
-    return Status::Ok();
-  }
-  table.value().name = resolved->entry.name;
+  const bool honours_desc = schema_format_ >= 4;
+  // The table's definition, needed only to parse an index not kept yet
+  // (when every index is kept, it parsed once already).
+  std::optional<Result<TableDefinition>> table;
   for (const std::string& name : resolved->entry.indexes) {
     const Result<std::optional<catalog::CatalogEntry>> found = find_in_catalog(txn, *catalog_, name);
     if (!found.ok()) return found.status();
     if (!found.value() || found.value()->type != "index") return kIndexNotInCatalog;
     catalog::CatalogEntry entry = *found.value();
     if (entry.root_page == 0) entry.root_page = catalog_->created_root(entry.object_id).value_or(0);
-    Result<IndexDefinition> definition = index_definition(table.value(), *resolved->schema, entry.name, entry.sql);
-    if (!definition.ok()) {  // a file sqlio does not write anyway (classify_file)
-      resolved->write_status = kUnmatchedIndexes;
-      resolved->indexes.clear();
-      return Status::Ok();
+    // Parsed once per content (M6-5g); the root is this resolution's.
+    const IndexDefinitionSource source{resolved->entry.sql, resolved->entry.name, honours_desc, entry.name, entry.sql};
+    std::shared_ptr<const IndexDefinition> parsed = index_definitions_.find(source);
+    if (parsed == nullptr) {
+      if (!table) {
+        table = definition_of(*resolved->schema, honours_desc);
+        if (table->ok()) table->value().name = resolved->entry.name;
+      }
+      Result<IndexDefinition> definition =
+          table->ok() ? index_definition(table->value(), *resolved->schema, entry.name, entry.sql)
+                      : Result<IndexDefinition>(table->status());
+      if (!definition.ok()) {  // a file sqlio does not write anyway (classify_file)
+        resolved->write_status = kUnmatchedIndexes;
+        resolved->indexes.clear();
+        return Status::Ok();
+      }
+      parsed = index_definitions_.keep(source, std::move(definition).value());
     }
-    definition.value().root = static_cast<PageNumber>(entry.root_page);
-    Result<std::shared_ptr<VersionedTable>> index = index_object(entry, definition.value(), writable);
+    IndexDefinition definition = *parsed;
+    definition.root = static_cast<PageNumber>(entry.root_page);
+    Result<std::shared_ptr<VersionedTable>> index = index_object(entry, definition, writable);
     if (!index.ok()) return index.status();
     txn.hold(*index.value());
-    resolved->indexes.push_back(ResolvedIndex{index.value().get(), std::move(definition).value()});
+    resolved->indexes.push_back(ResolvedIndex{index.value().get(), std::move(definition)});
   }
   return Status::Ok();
 }
@@ -407,6 +418,10 @@ std::size_t Database::cached_schemas() const {
   std::lock_guard<std::mutex> guard(schemas_mutex_);
   return schemas_.size();
 }
+
+std::size_t Database::cached_index_definitions() const { return index_definitions_.size(); }
+
+std::size_t Database::index_definitions_parsed() const { return index_definitions_.offered(); }
 
 std::size_t Database::cached_schema_text() const {
   std::lock_guard<std::mutex> guard(schemas_mutex_);

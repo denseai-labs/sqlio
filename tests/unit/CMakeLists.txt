@@ -73,6 +73,7 @@ add_executable(sqlio_unit_tests
   storage/btree_test.cpp
   storage/btree_write_test.cpp
   storage/index_write_test.cpp
+  storage/index_definition_cache_test.cpp
   property/history_checker_test.cpp)
 
 target_link_libraries(sqlio_unit_tests PRIVATE

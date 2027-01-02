@@ -582,6 +582,49 @@ TEST(IndexAccessDifferentialTest, UpdatesVisitRowsInSqlitesOrder) {
   same(d, "UPDATE x SET v = CASE id WHEN 1 THEN 'bad' ELSE 'dup' END; SELECT * FROM x NOT INDEXED ORDER BY id;");
 }
 
+// An index's definition is kept by what it is parsed from (M6-5g): the
+// table's and the index's SQL text. An index dropped and created again
+// under its name on other columns, a table created again with its columns
+// in another order under the same CREATE INDEX text, and an automatic
+// index of the same name on a table created again, are each parsed anew:
+// the path, and so the order of the rows, is the new index's.
+TEST(IndexAccessDifferentialTest, AnIndexCreatedAgainUnderItsNameIsReadAsItIsNow) {
+  const test_support::TempDir dir;
+  SqlDifferential d(dir.path().string());
+  same(d, "CREATE TABLE t(id INTEGER PRIMARY KEY, a, b);"
+          "INSERT INTO t VALUES (1, 3, 'z'), (2, 1, 'y'), (3, 2, 'x'), (4, 1, 'w');"
+          "CREATE INDEX t_i ON t(a);");
+  same_order(d, "SELECT id, a FROM t WHERE a > 0");
+  same(d, "DROP INDEX t_i; CREATE INDEX t_i ON t(b);");
+  same_order(d, "SELECT id, b FROM t WHERE b > 'a';"
+                "SELECT id, a FROM t WHERE a > 0");
+
+  // The same CREATE INDEX text on a table whose columns are now in another order.
+  same(d, "DROP TABLE t; CREATE TABLE t(id INTEGER PRIMARY KEY, b, a);"
+          "INSERT INTO t VALUES (1, 'z', 3), (2, 'y', 1), (3, 'x', 2), (4, 'w', 1);"
+          "CREATE INDEX t_i ON t(b);");
+  same_order(d, "SELECT id, b FROM t WHERE b > 'a';"
+                "SELECT id, a FROM t WHERE a > 0");
+
+  // sqlite_autoindex_u_1, of no CREATE INDEX text, on another column.
+  same(d, "CREATE TABLE u(id INTEGER PRIMARY KEY, a UNIQUE, b);"
+          "INSERT INTO u VALUES (1, 3, 'z'), (2, 1, 'y'), (3, 2, 'x');");
+  same_order(d, "SELECT id, a FROM u WHERE a > 0");
+  same(d, "DROP TABLE u; CREATE TABLE u(id INTEGER PRIMARY KEY, a, b UNIQUE);"
+          "INSERT INTO u VALUES (1, 3, 'z'), (2, 1, 'y'), (3, 2, 'x');");
+  same_order(d, "SELECT id, b FROM u WHERE b > 'a';"
+                "SELECT id, a FROM u WHERE a > 0");
+  same(d, "INSERT INTO u VALUES (4, 3, 'w'); INSERT INTO u VALUES (5, 4, 'w');");
+  same_order(d, "SELECT id, b FROM u WHERE b > 'a'");
+
+  // Writes keep each index as it is now: SQLite checks sqlio's file.
+  same(d, "UPDATE t SET b = 'v' WHERE id = 2; DELETE FROM t WHERE a = 2; INSERT INTO t VALUES (9, 'a', 0);");
+  same_order(d, "SELECT id, b FROM t WHERE b > ''");
+  d.close_sqlio();
+  test_support::OracleDb file(dir.file("sqlio.db"));
+  EXPECT_EQ(file.integrity_check(), "ok");
+}
+
 }  // namespace
 }  // namespace conformance
 }  // namespace sqlio
