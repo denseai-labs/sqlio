@@ -18,12 +18,20 @@
 #include "storage/schema.h"
 
 #include <cstdint>
-#include <functional>
 #include <limits>
+#include <optional>
 #include <vector>
 
 namespace sqlio {
 namespace exec {
+
+// A range bound evaluated when the scan reaches it, not at planning
+// (M6-5c-2): `column op value`, under the comparison's affinity.
+struct DeferredBound {
+  sql::ExprId value = sql::kNoExpr;
+  sql::Tk op = sql::Tk::kEq;
+  sql::Comparison comparison;
+};
 
 // An index path (M6-5c-1; ADR-0011 "Reads"): the key ranges of one index
 // that hold every row the WHERE can match (maybe more), in key order and
@@ -38,11 +46,13 @@ struct IndexAccess {
   // rows, the table not read.
   bool covering = false;
   // When set, the ranges have no end yet (M6-5c-2): SQLite evaluates a
-  // range's end bound only after its seek found an entry. The scanner calls
-  // it once, when the index has an entry at or after the first range's
-  // start; it evaluates the bound and gives each range its end, dropping
-  // those left empty (all of them for a NULL bound).
-  std::function<Status(std::vector<KeyRange>*)> end_bound;
+  // range's end bound only after its seek found an entry. The scanner
+  // applies it (apply_end_bound) once the index has an entry at or after
+  // the first range's start. `prefixes` are the ranges' equality values,
+  // `key` the index's key columns, to build each end.
+  std::optional<DeferredBound> end;
+  std::vector<std::vector<Value>> prefixes;
+  std::vector<sqlite_format::KeyColumn> key;
 };
 
 struct Access {
@@ -53,12 +63,13 @@ struct Access {
   std::int64_t low = std::numeric_limits<std::int64_t>::min();
   std::int64_t high = std::numeric_limits<std::int64_t>::max();
   IndexAccess index;
-  // The rowid loop's range bounds, evaluated by the scanner (M6-5c-2): the
-  // one the seek starts from first (the lower, or the upper in reverse),
-  // the other only when the seek found a row, as SQLite codes its IPK
-  // range; each narrows low and high, or makes the access empty.
-  std::function<Status(Access*)> rowid_lower;
-  std::function<Status(Access*)> rowid_upper;
+  // The rowid loop's range bounds, applied by the scanner (M6-5c-2,
+  // apply_rowid_bound): the one the seek starts from first (the lower, or
+  // the upper in reverse), the other only when the seek found a row, as
+  // SQLite codes its IPK range; each narrows low and high, or makes the
+  // access empty.
+  std::optional<DeferredBound> rowid_lower;
+  std::optional<DeferredBound> rowid_upper;
   bool uses_index() const noexcept { return index.position >= 0; }
   bool all() const noexcept {
     return !empty && !uses_index() && !rowid_lower && !rowid_upper &&
@@ -88,8 +99,11 @@ struct PlanTable {
 // The rowids `where` can match (all of them without a WHERE), as SQLite
 // sets its loop up before the first row: the terms with no column (joined
 // by AND) are tested first, and one not true matches nothing; then the
-// rowid's bounds are evaluated. Their errors are the statement's, whether
-// or not the table has rows.
+// chosen loop's values are evaluated (a rowid loop's range bounds and an
+// index range's end are left to the scanner, DeferredBound). Their errors
+// are the statement's, whether or not the table has rows. The pieces:
+// where_terms (the WHERE's terms), loop_planner (the loop SQLite keeps),
+// planner (the access of that loop).
 //
 // With `table` (M6-5c-1), an index may answer the WHERE instead, as SQLite's
 // planner chooses one without ANALYZE in the common cases (the differences
@@ -118,6 +132,13 @@ struct PlanTable {
 Result<Access> plan_access(const sql::Statement& statement, const sql::BoundStatement& bound,
                            const std::vector<sql::ResultItem>* results, sql::ExprId where, Evaluator& evaluator,
                            const PlanTable* table = nullptr);
+
+// Evaluates `access->end` and gives each range its end, dropping those
+// left empty (all of them for a NULL end); the end is then cleared.
+Status apply_end_bound(Evaluator& evaluator, IndexAccess* access);
+
+// Evaluates a rowid bound and narrows `access` by it.
+Status apply_rowid_bound(Evaluator& evaluator, const DeferredBound& bound, Access* access);
 
 // Whether reading the table in rowid order (`access`) already gives the
 // rows in ORDER BY order, as SQLite's wherePathSatisfiesOrderBy decides it

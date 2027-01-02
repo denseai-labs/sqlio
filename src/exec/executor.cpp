@@ -169,9 +169,11 @@ std::string encode_row(const TableRows& t, std::vector<Value> columns) {
 class Scanner {
  public:
   // `wanted`: the columns decoded (all if null); it must outlive the scanner.
+  // `evaluator`: evaluates the access's deferred bounds (M6-5c-2); it must
+  // outlive the scanner.
   Scanner(const Context& c, const TableRows& t, const Access& access, const std::vector<bool>* wanted,
-          ScanOrder order = ScanOrder::kAscending, std::int64_t limit = -1)
-      : c_(c), t_(t), access_(access), wanted_(wanted) {
+          Evaluator* evaluator, ScanOrder order = ScanOrder::kAscending, std::int64_t limit = -1)
+      : c_(c), t_(t), access_(access), wanted_(wanted), evaluator_(evaluator) {
     if (access.uses_index()) {
       index_table_ = &t.indexes[static_cast<std::size_t>(access.index.position)];
       covering_ = access.index.covering;
@@ -179,7 +181,7 @@ class Scanner {
       return;  // in index order: an ORDER BY is sorted (scan_order), a LIMIT keeps normal batches
     }
     reverse_ = order == ScanOrder::kDescending;
-    bounds_pending_ = access.rowid_lower || access.rowid_upper;
+    bounds_pending_ = access.rowid_lower.has_value() || access.rowid_upper.has_value();
     set_rowid_range();
     if (reverse_ && limit > 0 && limit < static_cast<std::int64_t>(kBatch)) {
       batch_size_ = static_cast<std::size_t>(limit);
@@ -423,10 +425,12 @@ class Scanner {
   // after OP_SeekGE.
   Status resolve_rowid_bounds() {
     bounds_pending_ = false;
-    const std::function<Status(Access*)>& first = reverse_ ? access_.rowid_upper : access_.rowid_lower;
-    const std::function<Status(Access*)>& second = reverse_ ? access_.rowid_lower : access_.rowid_upper;
+    const std::optional<DeferredBound> first = reverse_ ? access_.rowid_upper : access_.rowid_lower;
+    const std::optional<DeferredBound> second = reverse_ ? access_.rowid_lower : access_.rowid_upper;
+    access_.rowid_lower.reset();
+    access_.rowid_upper.reset();
     if (first) {
-      const Status s = first(&access_);
+      const Status s = apply_rowid_bound(*evaluator_, *first, &access_);
       if (!s.ok()) return s;
     }
     if (!access_.empty && second) {
@@ -437,7 +441,7 @@ class Scanner {
         done_ = true;
         return Status::Ok();
       }
-      const Status s = second(&access_);
+      const Status s = apply_rowid_bound(*evaluator_, *second, &access_);
       if (!s.ok()) return s;
     }
     if (access_.empty) {
@@ -478,20 +482,18 @@ class Scanner {
         last_index_key_.reset();
         range_done_ = false;
       }
-      if (!cursor_ && access_.index.end_bound && range_index_ == 0) {
+      if (!cursor_ && access_.index.end && range_index_ == 0) {
         // The end bound only once the seek found an entry (M6-5c-2): none
         // at or after the first range's start, no row and no evaluation.
         KeyRange from = ranges[0];
         from.end.reset();
         Result<bool> any = any_in(*index_table_->table, from);
         if (!any.ok()) return any.status();
-        std::function<Status(std::vector<KeyRange>*)> end_bound = std::move(access_.index.end_bound);
-        access_.index.end_bound = nullptr;
         if (!any.value()) {
           done_ = true;
           return Status::Ok();
         }
-        const Status bounded = end_bound(&access_.index.ranges);
+        const Status bounded = apply_end_bound(*evaluator_, &access_.index);
         if (!bounded.ok()) return bounded;
         if (ranges.empty()) {
           done_ = true;
@@ -540,6 +542,7 @@ class Scanner {
   const TableRows& t_;
   Access access_;
   const std::vector<bool>* wanted_;
+  Evaluator* evaluator_;
   KeyRange range_;
   std::optional<std::string> last_key_;  // the key of the last row returned
   std::uint64_t rollbacks_seen_ = 0;     // cursor_->rollbacks() when the batch came
@@ -652,7 +655,7 @@ class SelectQuery final : public Query {
       // A filter or OFFSET may need many visits even for LIMIT 1. Keep
       // normal batches then, so skipped rows do not each cause a re-seek.
       const auto take = select_.where == sql::kNoExpr && offset_ <= 0 ? limit_ : -1;
-      scanner_ = std::make_unique<Scanner>(c_, table_, access.value(), &wanted_, order, take);
+      scanner_ = std::make_unique<Scanner>(c_, table_, access.value(), &wanted_, &evaluator_, order, take);
     } else {
       order = ScanOrder::kAscending;  // no FROM: one row, its ORDER BY never evaluated (nOBSat)
     }
@@ -1186,7 +1189,7 @@ Status matching_rowids(const Context& c, const TableRows& t, ExprId where, bool 
   if (!access.ok()) return access.status();
   if (used != nullptr) *used = access.value();
   const std::vector<bool> wanted = used_columns(*c.bound, t.table->columns.size());
-  Scanner scanner(c, t, access.value(), &wanted);
+  Scanner scanner(c, t, access.value(), &wanted, &evaluator);
   Buffered room(c);
   Row row;  // its memory reused from row to row
   for (;;) {

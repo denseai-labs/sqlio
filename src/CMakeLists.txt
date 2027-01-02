@@ -37,7 +37,9 @@ add_library(sqlio
   schema/table_schema.cpp
   exec/evaluator.cpp
   exec/executor.cpp
+  exec/loop_planner.cpp
   exec/planner.cpp
+  exec/where_terms.cpp
   scheduler/thread_pool.cpp
   sql/binder.cpp
   sql/complete.cpp
