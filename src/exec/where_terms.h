@@ -93,6 +93,9 @@ class WhereTerms {
   // An = or IS (not IS TRUE/FALSE) with a column or the rowid on a side:
   // SQLite's WO_EQ or WO_IS term.
   bool is_equality(sql::ExprId id) const;
+  // Whether `id` refers to a column of the table or the rowid (through
+  // result aliases): SQLite's prereqAll including the table.
+  bool refers_to_table(sql::ExprId id) const;
   // The comparison with its sides swapped (a < b as b > a).
   static sql::Tk mirrored(sql::Tk op);
 

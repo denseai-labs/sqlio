@@ -133,6 +133,25 @@ bool WhereTerms::is_equality(ExprId id) const {
   return eq && (is_column_ref(e.left) || is_column_ref(e.right));
 }
 
+bool WhereTerms::refers_to_table(ExprId root) const {
+  std::vector<ExprId> todo{root};
+  while (!todo.empty()) {
+    const ExprId id = todo.back();
+    todo.pop_back();
+    const sql::BoundExpr& b = bound(id);
+    if (b.ref == sql::Ref::kColumn || b.ref == sql::Ref::kRowid) return true;
+    if (b.ref == sql::Ref::kAlias && results_ != nullptr) {
+      todo.push_back((*results_)[static_cast<std::size_t>(b.result)].expr);
+      continue;
+    }
+    const Expr& e = node(id);
+    for (const ExprId item : e.list) todo.push_back(item);
+    if (e.left != sql::kNoExpr) todo.push_back(e.left);
+    if (e.right != sql::kNoExpr) todo.push_back(e.right);
+  }
+  return false;
+}
+
 Tk WhereTerms::mirrored(Tk op) {
   switch (op) {
     case Tk::kLt: return Tk::kGt;

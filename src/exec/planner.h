@@ -48,17 +48,15 @@ struct IndexAccess {
   // When set, the ranges have no end yet (M6-5c-2): SQLite evaluates a
   // range's end bound only after its seek found an entry. The scanner
   // applies it (apply_end_bound) once the index has an entry at or after
-  // the first range's start. `prefixes` are the ranges' equality values,
-  // `key` the index's key columns, to build each end.
+  // the first range's start. `prefixes` are the ranges' equality values, to
+  // build each end (the smaller key of a range read backwards).
   std::optional<DeferredBound> end;
-  bool end_is_smaller = false;  // reading backwards: the end is each range's smaller key
   // With `end`: the entries the first range's seek may land on, the end's
   // side open (SQLite's OP_SeekGT/GE, or LT/LE backwards, past the NULLs
   // when only the end bounds a column that may hold them, bSeekPastNull);
   // the end is evaluated only if one exists.
   std::optional<KeyRange> seek;
   std::vector<std::vector<Value>> prefixes;
-  std::vector<sqlite_format::KeyColumn> key;
 };
 
 struct Access {
@@ -144,9 +142,10 @@ Result<Access> plan_access(const sql::Statement& statement, const sql::BoundStat
                            const std::vector<sql::ResultItem>* results, sql::ExprId where, Evaluator& evaluator,
                            const PlanTable* table = nullptr, const OrderRequest* order = nullptr);
 
-// Evaluates `access->end` and gives each range its end, dropping those
-// left empty (all of them for a NULL end); the end is then cleared.
-Status apply_end_bound(Evaluator& evaluator, IndexAccess* access);
+// Evaluates `access->end` and gives each range its end (`key`: the index's
+// key columns), dropping those left empty (all of them for a NULL end); the
+// end is then cleared.
+Status apply_end_bound(Evaluator& evaluator, const std::vector<sqlite_format::KeyColumn>& key, IndexAccess* access);
 
 // Evaluates a rowid bound and narrows `access` by it.
 Status apply_rowid_bound(Evaluator& evaluator, const DeferredBound& bound, Access* access);

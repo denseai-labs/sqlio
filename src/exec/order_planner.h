@@ -5,9 +5,8 @@
 // docs/sql/spec.md §5), as SQLite 3.55.0 weighs it: whether a loop gives
 // the order (wherePathSatisfiesOrderBy), what a sort would cost
 // (whereSortingCost), which indexes might give the order
-// (indexMightHelpWithOrderBy), and the rows a loop is estimated to leave
-// once the WHERE's other terms are tested (whereLoopOutputAdjust, which
-// SQLite applies to one table only with an ORDER BY).
+// (indexMightHelpWithOrderBy). The rows estimate SQLite adjusts only with
+// an ORDER BY is row_estimate's.
 
 #include "exec/evaluator.h"
 #include "exec/where_terms.h"
@@ -29,7 +28,7 @@ struct OrderRequest {
   const std::vector<sql::OrderItem>* items = nullptr;  // not empty
   std::size_t result_columns = 0;                      // after `*` is expanded
   // SQLite's iLimit: the LogEst of a LIMIT it uses in its costs
-  // (SF_FixedLimit, see sqlite_small_integer), else none.
+  // (SF_FixedLimit, see row_estimate.h's sqlite_small_integer), else none.
   std::optional<int> limit;
 };
 
@@ -47,18 +46,10 @@ struct LoopOrder {
   bool nulls_apart = false;
 };
 
-// The value of `id` as SQLite's sqlite3ExprIsInteger sees it when it plans:
-// an integer literal that fits in 32 bits, under unary + and -; or, with
-// `bound_parameters`, a parameter bound to an INTEGER from 0 to 2^31-1.
-std::optional<std::int64_t> sqlite_small_integer(const sql::Statement& statement, sql::ExprId id,
-                                                 Evaluator* bound_parameters);
-
 class OrderPlanner {
  public:
-  // `where` analyzed for the statement's table; `evaluator` reads bound
-  // parameters for whereLoopOutputAdjust's heuristic. Both must outlive it.
-  OrderPlanner(const WhereTerms& where, const OrderRequest& request, const sql::Statement& statement,
-               Evaluator& evaluator);
+  // `where` analyzed for the statement's table; both must outlive it.
+  OrderPlanner(const WhereTerms& where, const OrderRequest& request);
 
   std::size_t size() const noexcept { return terms_.size(); }
 
@@ -74,11 +65,6 @@ class OrderPlanner {
   // whereSortingCost of `rows` rows (LogEst) whose first `sorted` terms are
   // in order already.
   int sorting_cost(int rows, int sorted) const;
-
-  // whereLoopOutputAdjust: `loop`'s rows lowered for each WHERE term on the
-  // table it does not use (one each; at most rSize - 10 or - 20 for an = or
-  // IS; twice a LIKE pattern's length for a LIKE).
-  int adjusted_rows(const WhereLoop& loop) const;
 
  private:
   // An ORDER BY term.
@@ -96,13 +82,9 @@ class OrderPlanner {
   // NULL` (and IN for `in_as_equality`) holds term `t` constant for `loop`.
   bool held_by_where(const Term& t, const WhereLoop& loop, bool in_as_equality) const;
   Term term_of(const sql::OrderItem& item) const;
-  bool refers_to_table(sql::ExprId id) const;
-  int like_pattern_length(sql::ExprId pattern) const;
 
   const WhereTerms& where_;
   const OrderRequest& request_;
-  const sql::Statement& st_;
-  Evaluator& evaluator_;
   std::vector<Term> terms_;
 };
 

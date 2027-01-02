@@ -7,6 +7,7 @@
 // cost model. Shapes and costs only: no value is evaluated here.
 
 #include "exec/order_planner.h"
+#include "exec/row_estimate.h"
 #include "exec/planner.h"
 #include "exec/where_terms.h"
 #include "storage/schema.h"
@@ -95,7 +96,9 @@ class LoopPlanner {
   // needing none a little cheaper (2 less of its unsorted cost). Ties of
   // cost, rows and unsorted cost go to the narrower index
   // (whereLoopIsNoBetter).
-  ChosenLoop choose(const OrderPlanner* order = nullptr) const;
+  // `rows`: given with an ORDER BY, the estimate each loop's rows are
+  // lowered by (whereLoopOutputAdjust).
+  ChosenLoop choose(const OrderPlanner* order = nullptr, const RowEstimate* rows = nullptr) const;
 
  private:
   bool shortcut(WhereLoop* loop) const;

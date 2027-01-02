@@ -4,6 +4,7 @@
 #include "core/test_points.h"
 #include "schema/table_schema.h"
 #include "exec/order_planner.h"
+#include "exec/row_estimate.h"
 #include "exec/planner.h"
 #include "format/compare.h"
 #include "format/database_header.h"
@@ -162,11 +163,96 @@ std::string encode_row(const TableRows& t, std::vector<Value> columns) {
   return sqlite_format::encode_record(columns, t.schema_format);
 }
 
+// The rowid range of `access` (from low to high), in its direction.
+KeyRange rowid_range(const Access& access) {
+  KeyRange range = KeyRange::all();
+  if (!access.all()) {
+    range.start = encode_rowid(access.low);
+    if (access.high != std::numeric_limits<std::int64_t>::max()) range.end = encode_rowid(access.high + 1);
+  }
+  range.reverse = access.reverse;
+  return range;
+}
+
+// A read's first seek (M6-5c-2): the bounds its access left to the seek
+// resolved as SQLite resolves them, the bound the seek starts from first,
+// the other only once the seek found an entry; for the rowid's range (the
+// start, then the end after OP_SeekGE) and an index's ranges (the end after
+// the first range's seek). Its only job: the scanner reads the rows.
+class SeekStart {
+ public:
+  // All must outlive it.
+  SeekStart(const Context& c, const TableRows& t, Evaluator& evaluator) : c_(c), t_(t), evaluator_(evaluator) {}
+
+  // Whether `access` has a bound left to the seek.
+  static bool pending(const Access& access) {
+    return access.rowid_lower.has_value() || access.rowid_upper.has_value() || access.index.end.has_value();
+  }
+
+  // Resolves those bounds into `access`, clearing them: false when no row
+  // can match (nothing to read).
+  Result<bool> resolve(Access* access) const { return access->uses_index() ? resolve_index(access) : resolve_rowid(access); }
+
+ private:
+  // Whether `table` holds an entry in `range` (its first one, read as any
+  // read, so the commit validates what was seen). A batch may come back
+  // empty with more to read (entries this transaction removed).
+  Result<bool> any_in(VersionedTable& table, const KeyRange& range) const {
+    Result<std::unique_ptr<Cursor>> opened = c_.txn->open_cursor(table, range);
+    if (!opened.ok()) return opened.status();
+    for (;;) {
+      Result<VersionedTable::ScanBatch> batch = opened.value()->next(1);
+      if (!batch.ok()) return batch.status();
+      if (!batch.value().rows.empty()) return true;
+      if (!batch.value().more) return false;
+    }
+  }
+
+  // The bound the seek starts from (the lower, the upper backwards), then,
+  // only when the seek finds a row from there, the other.
+  Result<bool> resolve_rowid(Access* access) const {
+    const std::optional<DeferredBound> first = access->reverse ? access->rowid_upper : access->rowid_lower;
+    const std::optional<DeferredBound> second = access->reverse ? access->rowid_lower : access->rowid_upper;
+    access->rowid_lower.reset();
+    access->rowid_upper.reset();
+    if (first) {
+      const Status s = apply_rowid_bound(evaluator_, *first, access);
+      if (!s.ok()) return s;
+    }
+    if (!access->empty && second) {
+      Result<bool> any = any_in(*t_.rows, rowid_range(*access));  // from the start, open on the end's side
+      if (!any.ok()) return any.status();
+      if (!any.value()) return false;
+      const Status s = apply_rowid_bound(evaluator_, *second, access);
+      if (!s.ok()) return s;
+    }
+    return !access->empty;
+  }
+
+  // The end bound once the first range's seek found an entry: none at or
+  // after its start, no row and no evaluation.
+  Result<bool> resolve_index(Access* access) const {
+    const ResolvedIndex& index = t_.indexes[static_cast<std::size_t>(access->index.position)];
+    Result<bool> any = any_in(*index.table, *access->index.seek);
+    access->index.seek.reset();
+    if (!any.ok()) return any.status();
+    if (!any.value()) return false;
+    const Status bounded = apply_end_bound(evaluator_, index.definition.key, &access->index);
+    if (!bounded.ok()) return bounded;
+    return !access->index.ranges.empty();
+  }
+
+  const Context& c_;
+  const TableRows& t_;
+  Evaluator& evaluator_;
+};
+
 // The rows of an access path, one at a time: a point is a read, a range a
 // scan in batches (each validated, ADR-0001); sqlite_schema's from the
 // catalog. Through an index (M6-5c-1; ADR-0011 "Reads"): each of its ranges
 // a scan of the index table in batches, each entry's row a point read of
-// the table, in index order.
+// the table, in index order. The bounds left to the first seek are
+// SeekStart's, resolved before the first read.
 class Scanner {
  public:
   // `wanted`: the columns decoded (all if null); it must outlive the scanner.
@@ -182,10 +268,8 @@ class Scanner {
       if (!access.index.ranges.empty()) range_ = access.index.ranges[0];
       return;  // in index order: an ORDER BY is sorted (scan_order), a LIMIT keeps normal batches
     }
-    reverse_ = access.reverse;
-    bounds_pending_ = access.rowid_lower.has_value() || access.rowid_upper.has_value();
-    set_rowid_range();
-    if (reverse_ && limit > 0 && limit < static_cast<std::int64_t>(kBatch)) {
+    range_ = rowid_range(access);
+    if (access.reverse && limit > 0 && limit < static_cast<std::int64_t>(kBatch)) {
       batch_size_ = static_cast<std::size_t>(limit);
     }
   }
@@ -227,12 +311,16 @@ class Scanner {
       catalog_ = catalog.value();
       return scan_batch(catalog_->table());
     }
-    if (index_table_ != nullptr) return load_index();
-    if (bounds_pending_) {
-      const Status resolved = resolve_rowid_bounds();
-      if (!resolved.ok()) return resolved;
-      if (done_) return Status::Ok();
+    if (SeekStart::pending(access_)) {  // the first seek (M6-5c-2)
+      Result<bool> any = SeekStart(c_, t_, *evaluator_).resolve(&access_);
+      if (!any.ok()) return any.status();
+      if (!any.value()) {
+        done_ = true;
+        return Status::Ok();
+      }
+      range_ = index_table_ != nullptr ? access_.index.ranges[0] : rowid_range(access_);
     }
+    if (index_table_ != nullptr) return load_index();
     if (access_.low == access_.high) {  // a point: one read
       done_ = true;
       const std::string key = encode_rowid(access_.low);
@@ -397,63 +485,6 @@ class Scanner {
   // A batch through a cursor (ADR-0001 "Statements and cursors"): each
   // batch is validated like a scan, and a SELECT still reading when its
   // transaction commits goes on with the state at the commit point.
-  // The rowid range from low and high, in the scan's direction.
-  void set_rowid_range() {
-    range_ = KeyRange::all();
-    if (!access_.all()) {
-      range_.start = encode_rowid(access_.low);
-      if (access_.high != std::numeric_limits<std::int64_t>::max()) range_.end = encode_rowid(access_.high + 1);
-    }
-    range_.reverse = reverse_;
-  }
-
-  // Whether `table` holds an entry in `range` (its first one, read as any
-  // read, so the commit validates what was seen). A batch may come back
-  // empty with more to read (entries this transaction removed).
-  Result<bool> any_in(VersionedTable& table, const KeyRange& range) {
-    Result<std::unique_ptr<Cursor>> opened = c_.txn->open_cursor(table, range);
-    if (!opened.ok()) return opened.status();
-    for (;;) {
-      Result<VersionedTable::ScanBatch> batch = opened.value()->next(1);
-      if (!batch.ok()) return batch.status();
-      if (!batch.value().rows.empty()) return true;
-      if (!batch.value().more) return false;
-    }
-  }
-
-  // The rowid loop's bounds (M6-5c-2), before the first read: the one the
-  // seek starts from (the lower, the upper in reverse), then, only when the
-  // seek finds a row, the other, as SQLite's IPK range evaluates its end
-  // after OP_SeekGE.
-  Status resolve_rowid_bounds() {
-    bounds_pending_ = false;
-    const std::optional<DeferredBound> first = reverse_ ? access_.rowid_upper : access_.rowid_lower;
-    const std::optional<DeferredBound> second = reverse_ ? access_.rowid_lower : access_.rowid_upper;
-    access_.rowid_lower.reset();
-    access_.rowid_upper.reset();
-    if (first) {
-      const Status s = apply_rowid_bound(*evaluator_, *first, &access_);
-      if (!s.ok()) return s;
-    }
-    if (!access_.empty && second) {
-      set_rowid_range();  // from the start, open on the end's side
-      Result<bool> any = any_in(*t_.rows, range_);
-      if (!any.ok()) return any.status();
-      if (!any.value()) {
-        done_ = true;
-        return Status::Ok();
-      }
-      const Status s = apply_rowid_bound(*evaluator_, *second, &access_);
-      if (!s.ok()) return s;
-    }
-    if (access_.empty) {
-      done_ = true;
-      return Status::Ok();
-    }
-    set_rowid_range();
-    return Status::Ok();
-  }
-
   Status scan_batch(VersionedTable& table) {
     if (!cursor_) {
       Result<std::unique_ptr<Cursor>> opened = c_.txn->open_cursor(table, range_);
@@ -483,23 +514,6 @@ class Scanner {
         cursor_.reset();
         last_index_key_.reset();
         range_done_ = false;
-      }
-      if (!cursor_ && access_.index.end && access_.index.seek && range_index_ == 0) {
-        // The end bound only once the seek found an entry (M6-5c-2): none
-        // at or after the first range's start, no row and no evaluation.
-        Result<bool> any = any_in(*index_table_->table, *access_.index.seek);
-        if (!any.ok()) return any.status();
-        if (!any.value()) {
-          done_ = true;
-          return Status::Ok();
-        }
-        const Status bounded = apply_end_bound(*evaluator_, &access_.index);
-        if (!bounded.ok()) return bounded;
-        if (ranges.empty()) {
-          done_ = true;
-          return Status::Ok();
-        }
-        range_ = ranges[0];
       }
       if (!cursor_) {
         Result<std::unique_ptr<Cursor>> opened = c_.txn->open_cursor(*index_table_->table, range_);
@@ -553,8 +567,6 @@ class Scanner {
   // Through an index (M6-5c-1): the index, the current range's position,
   // each buffered row's index key, the last one returned.
   const ResolvedIndex* index_table_ = nullptr;
-  bool reverse_ = false;         // a rowid scan in descending order
-  bool bounds_pending_ = false;  // the rowid loop's bounds not evaluated yet (M6-5c-2)
   bool covering_ = false;  // its entries hold every column read (M6-5c-1)
   std::size_t range_index_ = 0;
   bool range_done_ = false;
@@ -850,6 +862,13 @@ class SelectQuery final : public Query {
         if (!v.ok()) return v.status();
         s.keys.push_back(std::move(v).value());
       }
+      // With a partial order SQLite makes the row's record right after its
+      // keys (makeSorterRecord, the deferred result columns loaded), before
+      // the block test and the LIMIT test: for every row read.
+      if (sorter_.presorted > 0) {
+        const Status made = make_record(&s, &computed, row);
+        if (!made.ok()) return made;
+      }
       if (sorter_.presorted > 0 && !rows_.empty() && compare_keys(s.keys, rows_.front().keys, sorter_.presorted) != 0) {
         // A new block: the one before is output (OP_Compare, OP_Gosub),
         // then the reading stops if the counter is down (OP_IfNot): the
@@ -869,19 +888,15 @@ class SelectQuery final : public Query {
   }
 
   // A row into the block: passed over when the counter is down and it
-  // would not be kept (no result computed), else its result columns
-  // computed and the row kept, the block's last dropped past its share.
+  // would not be kept (no result computed, unless a partial order made its
+  // record already, in fill), else its result columns computed and the row
+  // kept, the block's last dropped past its share.
   Status keep_row(Sorted s, std::vector<std::optional<Value>> computed, const Row& row) {
     // A max-heap of the block's rows once the counter is down: the last on top.
     const auto heap_order = [this](const Sorted& a, const Sorted& b) { return later(b, a); };
-    // With a partial order SQLite makes the record before the LIMIT test
-    // (makeSorterRecord, the deferred result columns loaded): for every
-    // row, the ones passed over too; otherwise after it.
+    // With a partial order the record is made already (fill); otherwise
+    // after the LIMIT test.
     const bool partial = sorter_.presorted > 0;
-    if (partial) {
-      const Status made = make_record(&s, &computed, row);
-      if (!made.ok()) return made;
-    }
     if (sorter_.cap >= 0 && rows_.size() == static_cast<std::size_t>(sorter_.cap) &&
         compare_keys(s.keys, rows_.front().keys) >= 0) {
       return Status::Ok();

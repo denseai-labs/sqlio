@@ -40,6 +40,7 @@ add_library(sqlio
   exec/loop_planner.cpp
   exec/order_planner.cpp
   exec/planner.cpp
+  exec/row_estimate.cpp
   exec/where_terms.cpp
   scheduler/thread_pool.cpp
   sql/binder.cpp

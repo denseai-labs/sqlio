@@ -66,10 +66,10 @@ bool cheaper_proper_subset(const WhereLoop& x, const WhereLoop& y) {
 // against the plan limit.)
 class LoopList {
  public:
-  // `order`: with an ORDER BY, each loop's rows are lowered for the terms
-  // it does not use before it is inserted (whereLoopOutputAdjust, before
+  // `rows`: with an ORDER BY, each loop's rows are lowered for the terms it
+  // does not use before it is inserted (whereLoopOutputAdjust, before
   // whereLoopInsert); it must outlive the list.
-  explicit LoopList(const OrderPlanner* order) : order_(order) {}
+  explicit LoopList(const RowEstimate* rows) : rows_(rows) {}
   // Whether the plan limit is reached: no more loops are tried.
   bool done() const noexcept { return done_; }
   const std::vector<WhereLoop>& loops() const noexcept { return loops_; }
@@ -80,7 +80,7 @@ class LoopList {
       return;
     }
     --limit_;
-    if (order_ != nullptr) t.rows = order_->adjusted_rows(t);
+    if (rows_ != nullptr) t.rows = rows_->adjusted_rows(t);
     if (!t.rowid()) {  // whereLoopAdjustCost: indexed loops only
       for (const WhereLoop& p : loops_) {
         if (p.rowid()) continue;
@@ -118,7 +118,7 @@ class LoopList {
   }
 
  private:
-  const OrderPlanner* order_;
+  const RowEstimate* rows_;
   std::vector<WhereLoop> loops_;
   int limit_ = kPlanLimit;
   bool done_ = false;
@@ -394,13 +394,13 @@ bool LoopPlanner::shortcut(WhereLoop* loop) const {
   return false;
 }
 
-ChosenLoop LoopPlanner::choose(const OrderPlanner* order) const {
+ChosenLoop LoopPlanner::choose(const OrderPlanner* order, const RowEstimate* rows) const {
   ChosenLoop chosen;
   if (shortcut(&chosen.loop)) {
     if (order != nullptr) chosen.order.satisfied = static_cast<int>(order->size());  // one row: nOBSat = all
     return chosen;
   }
-  LoopList list(order);
+  LoopList list(rows);
   add_rowid_loops(where_, order, &list);
   if (!table_.not_indexed) {
     for (std::size_t q = table_.indexes.size(); q-- > 0 && !list.done();) {

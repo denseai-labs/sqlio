@@ -2,6 +2,7 @@
 
 #include "exec/loop_planner.h"
 #include "exec/order_planner.h"
+#include "exec/row_estimate.h"
 #include "exec/where_terms.h"
 
 #include "format/index_key.h"
@@ -163,9 +164,15 @@ class Planner {
     // The loop, chosen from the terms' shapes before any value is
     // evaluated, as SQLite plans before it codes the loop.
     where_.analyze(terms);
+    // With an ORDER BY: its rules, and SQLite's rows estimate it brings.
     std::optional<OrderPlanner> orderer;
-    if (order != nullptr) orderer.emplace(where_, *order, st_, evaluator_);
-    const ChosenLoop chosen = LoopPlanner(where_, *table_).choose(orderer ? &*orderer : nullptr);
+    std::optional<RowEstimate> rows;
+    if (order != nullptr) {
+      orderer.emplace(where_, *order);
+      rows.emplace(where_, st_, evaluator_);
+    }
+    const ChosenLoop chosen =
+        LoopPlanner(where_, *table_).choose(orderer ? &*orderer : nullptr, rows ? &*rows : nullptr);
     const WhereLoop& loop = chosen.loop;
     // What the reading order gives of the ORDER BY. NULLs read apart
     // (WHERE_BIGNULL_SORT) are sorted instead: a stable sort of the rows
@@ -366,10 +373,8 @@ class Planner {
     }
     if (second != nullptr && !keys.empty()) {
       access.index.end = DeferredBound{second->values[0], second->op, second->comparison};
-      access.index.end_is_smaller = reverse;
       access.index.seek = first_seek(plan, index, keys[0], range_prefixes[0], first, start, desc, reverse);
       access.index.prefixes = std::move(range_prefixes);
-      access.index.key = index.key;
     }
     if (access.index.ranges.empty()) access.empty = true;
     return access;
@@ -424,7 +429,7 @@ class Planner {
 
 }  // namespace
 
-Status apply_end_bound(Evaluator& evaluator, IndexAccess* access) {
+Status apply_end_bound(Evaluator& evaluator, const std::vector<sqlite_format::KeyColumn>& key, IndexAccess* access) {
   if (!access->end) return Status::Ok();
   const DeferredBound end = *access->end;
   access->end.reset();
@@ -434,8 +439,8 @@ Status apply_end_bound(Evaluator& evaluator, IndexAccess* access) {
   if (v.value()) {  // a NULL end: no row (OP_IsNull)
     for (std::size_t r = 0; r < access->ranges.size(); ++r) {
       KeyRange range = access->ranges[r];
-      const std::string bound = bounded_key(access->prefixes[r], *v.value(), access->key);
-      if (access->end_is_smaller) {
+      const std::string bound = bounded_key(access->prefixes[r], *v.value(), key);
+      if (range.reverse) {  // read backwards, the end is the smaller key
         range.start = bound;
       } else {
         range.end = sqlite_format::prefix_end(bound);

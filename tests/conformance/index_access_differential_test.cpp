@@ -428,9 +428,19 @@ TEST(IndexAccessDifferentialTest, AnOrderByReadsInAnIndexsOrder) {
   // passed over, still overflows abs(x). A full sort passes it over first.
   same(d, "CREATE TABLE q(id INTEGER PRIMARY KEY, a, y, x, b, pad); CREATE INDEX q_ayxb ON q(a, y, x, b);"
           "INSERT INTO q VALUES (1, 1, 1, 1, 1, 0), (2, 1, 2, -9223372036854775808, 5, 0), (3, 2, 1, 1, 1, 0);");
+  // The next block's first row too: its record is made before the block
+  // test, so its overflow comes before the block before is returned (no
+  // row before the error), whether or not the LIMIT is reached.
+  same(d, "CREATE TABLE r(id INTEGER PRIMARY KEY, a, y, x, b, pad); CREATE INDEX r_ayxb ON r(a, y, x, b);"
+          "INSERT INTO r VALUES (1, 1, 1, 1, 2, 0), (2, 1, 2, 3, 1, 0), (3, 2, 1, -9223372036854775808, 1, 0),"
+          " (4, 3, 1, 1, 1, 0);");
   const std::pair<std::string, Verdict> records[] = {
       {"SELECT abs(x) FROM q ORDER BY a, b LIMIT 1", Verdict::kBothFailed},
       {"SELECT abs(x) FROM q WHERE a = 1 ORDER BY b LIMIT 1", Verdict::kSame},
+      {"SELECT abs(x) FROM r ORDER BY a, b LIMIT 1", Verdict::kBothFailed},
+      {"SELECT abs(x) FROM r ORDER BY a, b LIMIT 2", Verdict::kBothFailed},
+      {"SELECT abs(x) FROM r ORDER BY a, b LIMIT 5", Verdict::kBothFailed},
+      {"SELECT abs(x) FROM r ORDER BY a, b", Verdict::kBothFailed},
   };
   for (const auto& [statement, verdict] : records) {
     const SqlDifferential::Result r = d.run(statement);
