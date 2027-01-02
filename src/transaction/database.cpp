@@ -343,43 +343,18 @@ Result<std::shared_ptr<VersionedTable>> Database::object_table(const catalog::Ca
 Result<std::shared_ptr<const schemadef::TableSchema>> Database::schema_of(const std::string& sql) {
   {
     std::lock_guard<std::mutex> guard(schemas_mutex_);
-    const auto it = schemas_.find(sql);
-    if (it != schemas_.end()) {
-      schemas_lru_.splice(schemas_lru_.begin(), schemas_lru_, it->second.position);
-      return it->second.schema;
-    }
+    if (const CachedSchema* cached = schemas_.find(sql)) return cached->schema;
   }
   // Parsed outside the lock, which every statement run takes; another
   // thread may parse the same text meanwhile, and the first kept wins.
   Result<schemadef::TableSchema> parsed = schemadef::table_schema(sql);
   if (!parsed.ok()) return parsed.status();
   auto schema = std::make_shared<const schemadef::TableSchema>(std::move(parsed).value());
-  std::lock_guard<std::mutex> guard(schemas_mutex_);
-  const auto it = schemas_.find(sql);
-  if (it != schemas_.end()) {
-    schemas_lru_.splice(schemas_lru_.begin(), schemas_lru_, it->second.position);
-    return it->second.schema;
-  }
-  // The list node first, so that a failed insert into the map (bad_alloc)
-  // leaves both as they were.
-  schemas_lru_.push_front(nullptr);
-  try {
-    const auto added = schemas_.emplace(sql, CachedSchema{schema, schemas_lru_.begin(), false, nullptr, Status::Ok()}).first;
-    schemas_lru_.front() = &added->first;
-  } catch (...) {
-    schemas_lru_.pop_front();
-    throw;
-  }
-  schemas_text_ += sql.size();
   // The bound (M4.5-7): the least recently used go first, never the one
-  // just parsed (a single text over the byte bound is kept alone).
-  while (schemas_.size() > 1 && (schemas_.size() > kMaxCachedSchemas || schemas_text_ > kMaxCachedSchemaText)) {
-    const auto oldest = schemas_.find(*schemas_lru_.back());
-    schemas_text_ -= oldest->first.size();
-    schemas_lru_.pop_back();
-    schemas_.erase(oldest);
-  }
-  return std::shared_ptr<const schemadef::TableSchema>(std::move(schema));
+  // just parsed (a single text over the byte bound is kept alone); an
+  // earlier one kept meanwhile wins.
+  std::lock_guard<std::mutex> guard(schemas_mutex_);
+  return schemas_.keep(sql, sql.size(), CachedSchema{std::move(schema), false, nullptr, Status::Ok()}).schema;
 }
 
 Result<std::shared_ptr<const sql::TableConstraints>> Database::constraints_of(const std::string& sql,
@@ -389,27 +364,26 @@ Result<std::shared_ptr<const sql::TableConstraints>> Database::constraints_of(co
   if (!needed) return std::shared_ptr<const sql::TableConstraints>();
   {
     std::lock_guard<std::mutex> guard(schemas_mutex_);
-    const auto it = schemas_.find(sql);
-    if (it != schemas_.end() && it->second.constraints_built) {
-      if (!it->second.constraints_status.ok()) return it->second.constraints_status;
-      return it->second.constraints;
+    const CachedSchema* cached = schemas_.peek(sql);
+    if (cached != nullptr && cached->constraints_built) {
+      if (!cached->constraints_status.ok()) return cached->constraints_status;
+      return cached->constraints;
     }
   }
   // Built outside the lock, as schema_of parses; the first kept wins.
   Result<std::shared_ptr<const sql::TableConstraints>> built = sql::bind_table_constraints(sql, bind_table_of_schema(schema));
   std::lock_guard<std::mutex> guard(schemas_mutex_);
-  const auto it = schemas_.find(sql);
-  if (it != schemas_.end()) {
-    if (!it->second.constraints_built) {
-      it->second.constraints_built = true;
+  if (CachedSchema* cached = schemas_.peek(sql)) {
+    if (!cached->constraints_built) {
+      cached->constraints_built = true;
       if (built.ok()) {
-        it->second.constraints = built.value();
+        cached->constraints = built.value();
       } else {
-        it->second.constraints_status = built.status();
+        cached->constraints_status = built.status();
       }
     }
-    if (!it->second.constraints_status.ok()) return it->second.constraints_status;
-    return it->second.constraints;
+    if (!cached->constraints_status.ok()) return cached->constraints_status;
+    return cached->constraints;
   }
   return built;
 }
@@ -425,7 +399,7 @@ std::size_t Database::index_definitions_parsed() const { return index_definition
 
 std::size_t Database::cached_schema_text() const {
   std::lock_guard<std::mutex> guard(schemas_mutex_);
-  return schemas_text_;
+  return schemas_.bytes();
 }
 
 Status Database::check_writable() const {

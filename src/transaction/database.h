@@ -317,15 +317,13 @@ class Database final : private catalog::CatalogFiles {
   std::optional<bool> foreign_keys_possible_;  // under foreign_keys_mutex_
   struct CachedSchema {
     std::shared_ptr<const schemadef::TableSchema> schema;
-    std::list<const std::string*>::iterator position;  // in schemas_lru_
     // constraints_of's result, once it is asked for.
     bool constraints_built = false;
     std::shared_ptr<const sql::TableConstraints> constraints;
     Status constraints_status;
   };
-  std::map<std::string, CachedSchema> schemas_;  // by CREATE TABLE text
-  std::list<const std::string*> schemas_lru_;    // keys of schemas_, most recently used first
-  std::size_t schemas_text_ = 0;                 // bytes of the keys
+  // By CREATE TABLE text, each charged its bytes; under schemas_mutex_.
+  BoundedLru<std::string, CachedSchema, std::less<>> schemas_{kMaxCachedSchemas, kMaxCachedSchemaText};
   IndexDefinitionCache index_definitions_;       // what resolve_indexes parsed, by its source
   std::atomic<bool> closed_{false};
   std::atomic<std::uint64_t> commits_since_gc_{0};
