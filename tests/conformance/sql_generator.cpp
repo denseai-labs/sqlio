@@ -28,7 +28,7 @@ const std::vector<std::string> kChecks = {"<> 7", "IS NOT NULL", "< 100", "NOT L
 
 }  // namespace
 
-SqlGenerator::SqlGenerator(std::uint64_t seed) : rng_(seed) {}
+SqlGenerator::SqlGenerator(std::uint64_t seed, bool indexed_reads) : rng_(seed), indexed_reads_(indexed_reads) {}
 
 unsigned SqlGenerator::below(unsigned n) { return static_cast<unsigned>(rng_() % n); }
 bool SqlGenerator::chance(unsigned percent) { return below(100) < percent; }
@@ -281,6 +281,7 @@ std::string SqlGenerator::select() {
   std::string s = "SELECT ";
   unsigned results = 0;
   std::vector<std::string> aliases;
+  std::size_t from_end = 0;  // where NOT INDEXED goes after the table
   if (t != nullptr && chance(15)) {
     s += chance(50) ? "*" : t->name + ".*";
     results = static_cast<unsigned>(t->columns.size()) + (t->has_key ? 1 : 0);
@@ -296,13 +297,22 @@ std::string SqlGenerator::select() {
     }
   }
   if (t != nullptr) {
-    // NOT INDEXED on every table: SQLite reads in the rowid order sqlio
-    // reads in, rather than through an index (M6-5b), so the rows an error
-    // leaves before it, and which row fails first, stay comparable.
-    s += " FROM " + quoted(t->name) + " NOT INDEXED";
+    // NOT INDEXED on every table (unless indexed_reads_, M6-5c-1): SQLite
+    // reads in the rowid order sqlio reads in, rather than through an
+    // index, so the rows an error leaves before it, and which row fails
+    // first, stay comparable whichever index either would choose.
+    s += " FROM " + quoted(t->name) + hint();
+    from_end = s.size();
     if (chance(70)) s += " WHERE " + condition(t, 3);
   }
-  if (chance(t != nullptr ? 50 : 15)) s += order_by(t, results, aliases);
+  if (chance(t != nullptr ? 50 : 15)) {
+    s += order_by(t, results, aliases);
+    // An ORDER BY answered by an index (SQLite reading in its order, a
+    // LIMIT stopping early) is M6-5c-2: until then such a SELECT keeps
+    // NOT INDEXED in indexed_reads_ too (added after the draws, so that
+    // the workload stays the seed's).
+    if (indexed_reads_ && t != nullptr) s.insert(from_end, " NOT INDEXED");
+  }
   return s;
 }
 
@@ -365,7 +375,7 @@ std::string SqlGenerator::insert() {
     s += " SELECT " + key_name(from);
     s += " + " + std::to_string(below(50));
     for (std::size_t i = 0; i < t.columns.size(); ++i) s += ", " + expression(&from, 2);
-    s += " FROM " + from.name + " NOT INDEXED";
+    s += " FROM " + from.name + hint();
     if (chance(50)) s += " WHERE " + condition(&from, 2);
     if (chance(30)) s += order_by(&from, static_cast<unsigned>(t.columns.size()) + 1, {});
     return s;
@@ -383,7 +393,7 @@ std::string SqlGenerator::insert() {
 
 std::string SqlGenerator::update() {
   const Table& t = table();
-  std::string s = "UPDATE " + t.name + " NOT INDEXED SET ";
+  std::string s = "UPDATE " + t.name + hint() + " SET ";
   if (chance(15)) {
     s += key_name(t);
     s += " = " + key_name(t);
@@ -402,7 +412,7 @@ std::string SqlGenerator::update() {
 
 std::string SqlGenerator::remove() {
   const Table& t = table();
-  std::string s = "DELETE FROM " + t.name + " NOT INDEXED";
+  std::string s = "DELETE FROM " + t.name + hint();
   if (chance(85)) s += " WHERE " + condition(&t, 2);
   return s;
 }

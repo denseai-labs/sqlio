@@ -47,6 +47,9 @@ namespace conformance {
 
 struct HistoryOptions {
   std::uint64_t seed = 1;
+  // Statements without NOT INDEXED (SqlGenerator's indexed_reads, M6-5c-1):
+  // reads through indexes, whose read sets are index ranges and rows.
+  bool indexed_reads = false;
   int connections = 4;
   int transactions = 15;  // per connection
   bool trace = false;     // print every transaction, in the serial order, when a difference is found

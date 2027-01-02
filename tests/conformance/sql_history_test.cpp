@@ -26,6 +26,7 @@ TEST(SqlHistoryTest, HistoriesAreSerialInCommitOrder) {
       HistoryOptions options;
       options.seed = seed * 10 + static_cast<std::uint64_t>(connections);
       options.connections = connections;
+      options.indexed_reads = seed % 2 == 0;  // half the histories read through indexes (M6-5c-1)
       options.transactions = 60 / connections;
       const HistoryReport report = run_history(options);
       for (const std::string& d : report.differences) ADD_FAILURE() << d;
@@ -67,6 +68,7 @@ TEST(SqlHistoryTest, TraceOneSeed) {
   HistoryOptions options;
   options.seed = std::strtoull(env.c_str(), nullptr, 10);
   options.connections = static_cast<int>(options.seed % 10);
+  options.indexed_reads = options.seed / 10 % 2 == 0;  // as HistoriesAreSerialInCommitOrder chose
   if (options.connections < 1) GTEST_SKIP() << "SQLIO_HISTORY_TRACE is seed*10+connections, connections 1..9";
   options.transactions = 60 / options.connections;
   options.trace = true;

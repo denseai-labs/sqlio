@@ -1049,6 +1049,60 @@ TEST(SessionTest, TheLastTransactionIsRecordedHoweverItEnds) {
   EXPECT_EQ(a.last_transaction().commit, created + 4);
 }
 
+// M6-5c-1: a SELECT still reading through an index at its transaction's
+// COMMIT reads the rest first, within Limits::max_result_buffer: past it
+// that SELECT is aborted and the commit goes on; within it the SELECT
+// returns every row after the commit.
+TEST(SessionTest, ASelectDrainedAtCommitStaysWithinTheResultBuffer) {
+  MemoryVfs vfs;
+  StorageOptions create;
+  create.create = true;
+  std::unique_ptr<Database> db = std::move(Database::open(vfs, "drain.db", create)).value();
+  Session setup(*db);
+  const auto run = [](Session& session, const std::string& sql) {
+    Result<std::unique_ptr<Statement>> st = session.prepare(sql);
+    if (!st.ok()) return st.status();
+    for (;;) {
+      const Result<bool> row = st.value()->step();
+      if (!row.ok()) return row.status();
+      if (!row.value()) return Status::Ok();
+    }
+  };
+  for (const char* ddl : {"CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)", "CREATE INDEX t_v ON t(v)",
+                          "CREATE TABLE other(x)"}) {
+    ASSERT_TRUE(run(setup, ddl).ok()) << ddl;
+  }
+  for (int i = 1; i <= 300; ++i) {
+    ASSERT_TRUE(run(setup, "INSERT INTO t VALUES (" + std::to_string(i) + ", '" + std::string(40, 'a') +
+                               std::to_string(1000 + i) + "')").ok());
+  }
+  for (const std::uint64_t buffer : {std::uint64_t{2000}, std::uint64_t{1} << 20}) {
+    SCOPED_TRACE(buffer);
+    SessionOptions options;
+    options.max_value_size = 100;  // the buffer limit is never below it
+    options.max_result_buffer = buffer;
+    Session s(*db, options);
+    ASSERT_TRUE(run(s, "BEGIN").ok());
+    ASSERT_TRUE(run(s, "INSERT INTO other VALUES (1)").ok());
+    Result<std::unique_ptr<Statement>> select = s.prepare("SELECT id FROM t WHERE v > 'a' AND v < 'b'");
+    ASSERT_TRUE(select.ok());
+    ASSERT_TRUE(select.value()->step().value());  // one batch read, the rest not
+    int rows = 1;
+    ASSERT_TRUE(run(s, "COMMIT").ok()) << "the commit goes on";
+    for (;;) {
+      const Result<bool> row = select.value()->step();
+      if (!row.ok() || !row.value()) {
+        EXPECT_EQ(row.ok(), buffer > 2000) << "aborted past the buffer, not within it";
+        break;
+      }
+      ++rows;
+    }
+    if (buffer > 2000) {
+      EXPECT_EQ(rows, 300);
+    }
+  }
+}
+
 // Limits::max_result_buffer (NFR-SEC-02): what one statement holds in
 // memory at once; SQLITE_LIMIT_LENGTH on bound values.
 TEST(SessionTest, BufferedRowsAndBoundValuesAreLimited) {

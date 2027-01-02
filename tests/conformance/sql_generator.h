@@ -29,7 +29,10 @@ namespace conformance {
 
 class SqlGenerator {
  public:
-  explicit SqlGenerator(std::uint64_t seed);
+  // `indexed_reads` (M6-5c-1): without NOT INDEXED, so that SQLite and
+  // sqlio may both read through an index; the workload is otherwise the
+  // same as the seed's (the same draws from the generator).
+  explicit SqlGenerator(std::uint64_t seed, bool indexed_reads = false);
 
   // The CREATE TABLE statements to start a workload with.
   std::vector<std::string> schema();
@@ -69,6 +72,9 @@ class SqlGenerator {
   std::string remove();
 
   std::mt19937_64 rng_;
+  bool indexed_reads_ = false;
+  // " NOT INDEXED" after a table, unless indexed_reads_.
+  const char* hint() const { return indexed_reads_ ? "" : " NOT INDEXED"; }
   std::vector<Table> tables_;
   int created_ = 0;
 };

@@ -244,6 +244,19 @@ TxnState Session::txn_state() const {
 // outlives the transaction once it commits (ADR-0001); a failed commit
 // rolled the transaction back, so such a SELECT fails with ABORT.
 Status Session::commit() {
+  // A statement still reading through an index reads the rest of its rows
+  // first (M6-5c-1): the commit then validates its index range and every
+  // row it leads to, and it returns them afterwards, the state at the
+  // commit point. One that cannot is aborted, as after a failed commit.
+  for (Statement* s : statements_) {
+    if (s->reading_ != txn_.get() || !s->query_) continue;
+    try {
+      const Status drained = s->query_->before_commit();
+      if (!drained.ok()) s->abort();
+    } catch (...) {  // out of memory: that statement only
+      s->abort();
+    }
+  }
   const Status committed = db_.manager().commit(*txn_);
   // Timed out waiting for the exclusive writer: nothing changed, the
   // transaction stays and COMMIT may run again (ADR-0008, SQLITE_BUSY).
@@ -275,6 +288,16 @@ void Session::rollback() {
   for (Statement* s : statements_) {
     if (s->reading_ != txn_.get()) continue;
     if (keep_reads) {
+      // A read through an index reads the rest of its rows first, as the
+      // snapshot holds them (M6-5c-1): it must not use the transaction,
+      // which goes below. One that cannot is aborted.
+      if (s->query_) {
+        try {
+          if (!s->query_->before_rollback().ok()) s->abort();
+        } catch (...) {
+          s->abort();
+        }
+      }
       s->reading_ = nullptr;  // no longer the session's transaction
     } else {
       s->abort();

@@ -61,7 +61,7 @@ std::string table_rows(const std::string& table) { return "SELECT rowid, * FROM 
 // the generator and std::mt19937_64's raw output decide it.
 void plan_workload(const HistoryOptions& options, std::vector<std::string>* schema,
                    std::vector<std::vector<Plan>>* plans) {
-  SqlGenerator gen(options.seed);
+  SqlGenerator gen(options.seed, options.indexed_reads);
   std::mt19937_64 rng(options.seed * 0x9e3779b97f4a7c15ULL + 1);
   *schema = gen.schema();
   plans->assign(static_cast<std::size_t>(options.connections), {});

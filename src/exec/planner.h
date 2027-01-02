@@ -14,12 +14,29 @@
 #include "exec/evaluator.h"
 #include "sql/ast.h"
 #include "sql/binder.h"
+#include "storage/key_range.h"
+#include "storage/schema.h"
 
 #include <cstdint>
 #include <limits>
+#include <vector>
 
 namespace sqlio {
 namespace exec {
+
+// An index path (M6-5c-1; ADR-0011 "Reads"): the key ranges of one index
+// that hold every row the WHERE can match (maybe more), in key order and
+// disjoint. The rows are read in index order: each range a scan of the
+// index table, each entry's row a point read of the table.
+struct IndexAccess {
+  int position = -1;  // in the table's indexes (PlanTable::indexes); -1: none
+  std::vector<KeyRange> ranges;
+  // At most one row (SQLite's WHERE_ONEROW for an index).
+  bool one_row = false;
+  // The index holds every column the statement reads: its entries are the
+  // rows, the table not read.
+  bool covering = false;
+};
 
 struct Access {
   bool empty = false;  // no row can match
@@ -28,9 +45,31 @@ struct Access {
   bool one_row = false;
   std::int64_t low = std::numeric_limits<std::int64_t>::min();
   std::int64_t high = std::numeric_limits<std::int64_t>::max();
+  IndexAccess index;
+  bool uses_index() const noexcept { return index.position >= 0; }
   bool all() const noexcept {
-    return !empty && low == std::numeric_limits<std::int64_t>::min() && high == std::numeric_limits<std::int64_t>::max();
+    return !empty && !uses_index() && low == std::numeric_limits<std::int64_t>::min() &&
+           high == std::numeric_limits<std::int64_t>::max();
   }
+};
+
+// What the planner may use of the statement's table for an index path
+// (M6-5c-1): its columns (affinities), its indexes in the order of the
+// file's schema (SQLite tries them newest first, as its index list holds
+// them, and keeps the first of equal cost), and NOT INDEXED.
+struct PlanTable {
+  const sql::BindTable* table = nullptr;
+  std::vector<const IndexDefinition*> indexes;
+  bool not_indexed = false;
+  // The columns the statement reads (the rowid and its alias aside), for a
+  // covering index; and whether it writes the rows it reads (UPDATE,
+  // DELETE: SQLite then wants one pass, WHERE_ONEPASS_DESIRED).
+  std::vector<bool> used;
+  bool writes = false;
+  // Reading the table in rowid order already gives the ORDER BY's order
+  // (scan_order): SQLite then keeps the table over a covering index, whose
+  // order would need a sort.
+  bool rowid_order_sorts = false;
 };
 
 // The rowids `where` can match (all of them without a WHERE), as SQLite
@@ -38,8 +77,34 @@ struct Access {
 // by AND) are tested first, and one not true matches nothing; then the
 // rowid's bounds are evaluated. Their errors are the statement's, whether
 // or not the table has rows.
+//
+// With `table` (M6-5c-1), an index may answer the WHERE instead, as SQLite's
+// planner chooses one without ANALYZE in the common cases (the differences
+// are in docs/sql/spec.md §5):
+// - a term is used for an index column only as SQLite allows it
+//   (sqlite3IndexAffinityOk: the comparison's affinity is none, TEXT on a
+//   TEXT column, or numeric on a numeric one; and its collation is the
+//   index column's): `col = v`, `col IS v`, `col IN (v, ...)` for leading
+//   columns, then `<`, `<=`, `>`, `>=`, BETWEEN for the next one;
+// - the path is the cheapest by SQLite's cost model without ANALYZE
+//   (whereLoopAddBtree, whereLoopAddBtreeIndex): a table of 2^20 rows, a
+//   seek of estLog; each equality leaving sqlite3DefaultRowEst's rows (10,
+//   9, 8, ..., one for a UNIQUE index's last column, twice as many for IS
+//   NULL), an IN list its values more, a range a quarter (a closed one a
+//   sixteenth); an index's cost from its rows and its row width against
+//   the table's (szIdxRow, szTabRow from the declared types), plus the
+//   table's rows unless it covers the statement; the rowid's equality, IN,
+//   range or full scan costed alike; a covering index read in full for a
+//   SELECT; of equal cost the rowid, then the newest index (SQLite's index
+//   list). When the rowid order gives the ORDER BY, an index is taken only
+//   for an equality (the sort SQLite would weigh is M6-5c-2);
+// - only the chosen path's bounds are evaluated before the first row (an
+//   index's equality values column by column, then its range's), as
+//   SQLite codes its loop; the others are tested on each row with the rest
+//   of the WHERE. The ranges hold at least the matching rows.
 Result<Access> plan_access(const sql::Statement& statement, const sql::BoundStatement& bound,
-                           const std::vector<sql::ResultItem>* results, sql::ExprId where, Evaluator& evaluator);
+                           const std::vector<sql::ResultItem>* results, sql::ExprId where, Evaluator& evaluator,
+                           const PlanTable* table = nullptr);
 
 // Whether reading the table in rowid order (`access`) already gives the
 // rows in ORDER BY order, as SQLite's wherePathSatisfiesOrderBy decides it

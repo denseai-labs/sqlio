@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <utility>
 
 namespace sqlio {
 namespace sql {
@@ -160,6 +161,90 @@ Affinity affinity_of_type(std::string_view type_name) noexcept {
     }
   }
   return affinity;
+}
+
+int size_estimate_of_type(std::string_view type_name) noexcept {
+  if (type_name.empty()) return 1;
+  constexpr auto word = [](char a, char b, char c, char d) {
+    return (static_cast<std::uint32_t>(a) << 24) + (static_cast<std::uint32_t>(b) << 16) +
+           (static_cast<std::uint32_t>(c) << 8) + static_cast<std::uint32_t>(d);
+  };
+  std::uint32_t h = 0;
+  Affinity affinity = Affinity::kNumeric;
+  std::size_t chars = std::string_view::npos;  // where sqlite3AffinityType's zChar points
+  std::size_t i = 0;
+  for (; i < type_name.size() && type_name[i] != '\0'; ++i) {
+    auto x = static_cast<unsigned char>(type_name[i]);
+    if (x >= 'A' && x <= 'Z') x = static_cast<unsigned char>(x - 'A' + 'a');
+    h = (h << 8) + x;
+    if (h == word('c', 'h', 'a', 'r')) {
+      affinity = Affinity::kText;
+      chars = i + 1;
+    } else if (h == word('c', 'l', 'o', 'b') || h == word('t', 'e', 'x', 't')) {
+      affinity = Affinity::kText;
+    } else if (h == word('b', 'l', 'o', 'b') && (affinity == Affinity::kNumeric || affinity == Affinity::kReal)) {
+      affinity = Affinity::kBlob;
+      if (i + 1 < type_name.size() && type_name[i + 1] == '(') chars = i + 1;
+    } else if ((h == word('r', 'e', 'a', 'l') || h == word('f', 'l', 'o', 'a') || h == word('d', 'o', 'u', 'b')) &&
+               affinity == Affinity::kNumeric) {
+      affinity = Affinity::kReal;
+    } else if ((h & 0x00FFFFFFu) == ((static_cast<std::uint32_t>('i') << 16) + ('n' << 8) + 't')) {
+      affinity = Affinity::kInteger;
+      break;
+    }
+  }
+  std::int64_t v = 0;
+  if (affinity == Affinity::kBlob || affinity == Affinity::kText) {
+    if (chars != std::string_view::npos) {
+      for (std::size_t j = chars; j < type_name.size() && type_name[j] != '\0'; ++j) {
+        if (type_name[j] >= '0' && type_name[j] <= '9') {  // sqlite3GetInt32: the digits, 0 on overflow
+          for (; j < type_name.size() && type_name[j] >= '0' && type_name[j] <= '9'; ++j) {
+            v = v * 10 + (type_name[j] - '0');
+            if (v > 2147483647) {
+              v = 0;
+              break;
+            }
+          }
+          break;
+        }
+      }
+    } else {
+      v = 16;
+    }
+  }
+  v = v / 4 + 1;
+  return static_cast<int>(v > 255 ? 255 : v);
+}
+
+int log_estimate(std::uint64_t x) noexcept {
+  static const int kFraction[] = {0, 2, 3, 5, 6, 7, 8, 9};
+  int y = 40;
+  if (x < 8) {
+    if (x < 2) return 0;
+    while (x < 8) {
+      y -= 10;
+      x <<= 1;
+    }
+  } else {
+    while (x > 255) {
+      y += 40;
+      x >>= 4;
+    }
+    while (x > 15) {
+      y += 10;
+      x >>= 1;
+    }
+  }
+  return kFraction[x & 7] + y - 10;
+}
+
+int log_estimate_add(int a, int b) noexcept {
+  static const unsigned char kAdd[] = {10, 10, 9, 9, 8, 8, 7, 7, 7, 6, 6, 6, 5, 5, 5, 4,
+                                       4,  4,  4, 3, 3, 3, 3, 3, 3, 2, 2, 2, 2, 2, 2, 2};
+  if (a < b) std::swap(a, b);
+  if (a > b + 49) return a;
+  if (a > b + 31) return a + 1;
+  return a + kAdd[a - b];
 }
 
 Value apply_column_affinity(Value value, Affinity affinity) {

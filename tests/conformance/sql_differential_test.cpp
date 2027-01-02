@@ -137,6 +137,51 @@ TEST(SqlGeneratorTest, RandomWorkloadsMatchSqlite) {
   EXPECT_GT(verdicts["both-failed"], 0);
 }
 
+// M6-5c-1: the same workloads without NOT INDEXED, so that both engines
+// may answer a WHERE through an index: the same rows and errors, and for a
+// SELECT without ORDER BY the same order, which is its path's, so that
+// sqlio chose the path SQLite chose (its cost model without ANALYZE).
+TEST(SqlGeneratorTest, RandomWorkloadsThroughIndexesMatchSqlite) {
+  const std::uint64_t first = env_number("SQLIO_SQL_SEED", 1);
+  const std::uint64_t seeds = env_number("SQLIO_SQL_SEEDS", 40);
+  constexpr int kStatements = 400;
+  std::map<std::string, int> verdicts;
+  int reported = 0;
+  int reported_order = 0;
+  for (std::uint64_t seed = first; seed < first + seeds && reported < 5; ++seed) {
+    SqlDifferential d;
+    SqlGenerator gen(seed, true);
+    std::vector<std::string> texts = gen.schema();
+    for (int i = 0; i < kStatements; ++i) texts.push_back(gen.statement());
+    int index = 0;
+    for (const std::string& text : texts) {
+      for (const std::string& statement : split_statements(text)) {
+        const SqlDifferential::Result r = d.run(statement);
+        ++verdicts[verdict_name(r.verdict)];
+        if (r.verdict == Verdict::kDifferent || r.verdict == Verdict::kGap) {
+          ADD_FAILURE() << "seed " << seed << ", statement " << index << " (through indexes):\n  " << statement
+                        << "\n  " << r.detail;
+          ++reported;
+        } else if (r.verdict == Verdict::kSame && show_rows(r.sqlio.rows) != show_rows(r.sqlite.rows)) {
+          // The same rows in another order: another path than SQLite's
+          // (the order of a SELECT without ORDER BY is its path's).
+          ++verdicts["same-rows-other-order"];
+          if (reported_order++ < 5) {
+            std::cout << "  other order, seed " << seed << ": " << statement << "\n    sqlio  " << show_rows(r.sqlio.rows)
+                      << "\n    SQLite " << show_rows(r.sqlite.rows) << "\n";
+          }
+        }
+      }
+      ++index;
+    }
+  }
+  std::cout << "[ sql differential, through indexes ]";
+  for (const auto& [name, count] : verdicts) std::cout << " " << name << " " << count;
+  std::cout << "\n";
+  EXPECT_GT(verdicts["same"], static_cast<int>(seeds) * kStatements / 3) << "most statements run on both";
+  EXPECT_EQ(verdicts["same-rows-other-order"], 0) << "another path than SQLite's (see the statements above)";
+}
+
 // FR-FMT-02 through SQL: the file a generated workload leaves (DDL,
 // AUTOINCREMENT, INSERT, UPDATE, DELETE, transactions) passes SQLite's
 // integrity_check and holds what SQLite's own run of the workload holds:

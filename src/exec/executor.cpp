@@ -28,6 +28,7 @@ namespace {
 using sql::ExprId;
 
 constexpr Status kMismatch(StatusCode::kMismatch, "datatype mismatch");
+constexpr Status kCorruptIndexEntry(StatusCode::kCorrupt, "an index entry without a rowid");
 constexpr Status kInterrupted(StatusCode::kInterrupted, "interrupted");
 constexpr Status kUtf16(StatusCode::kUnsupported, "SQL on a UTF-16 database is not supported");
 constexpr Status kSchemaRowid(StatusCode::kUnsupported, "the rowids of sqlite_schema are not kept");
@@ -55,6 +56,20 @@ struct TableRows {
   std::uint32_t schema_format = 4;
   std::vector<ResolvedIndex> indexes;  // its indexes (M6-5a), which its writes keep in step
 };
+
+std::vector<bool> used_columns(const sql::BoundStatement& bound, std::size_t count);
+
+// What the planner may use of `t` (M6-5c-1): it owns nothing, so `t`
+// must outlive it.
+PlanTable plan_table(const Context& c, const TableRows& t, bool not_indexed, bool writes) {
+  PlanTable p;
+  p.table = t.table;
+  p.not_indexed = not_indexed;
+  p.writes = writes;
+  p.used = used_columns(*c.bound, t.table->columns.size());
+  for (const ResolvedIndex& index : t.indexes) p.indexes.push_back(&index.definition);
+  return p;
+}
 
 Result<TableRows> open_rows(const Context& c, const sql::BindTable& table) {
   TableRows t;
@@ -148,13 +163,21 @@ std::string encode_row(const TableRows& t, std::vector<Value> columns) {
 
 // The rows of an access path, one at a time: a point is a read, a range a
 // scan in batches (each validated, ADR-0001); sqlite_schema's from the
-// catalog.
+// catalog. Through an index (M6-5c-1; ADR-0011 "Reads"): each of its ranges
+// a scan of the index table in batches, each entry's row a point read of
+// the table, in index order.
 class Scanner {
  public:
   // `wanted`: the columns decoded (all if null); it must outlive the scanner.
   Scanner(const Context& c, const TableRows& t, const Access& access, const std::vector<bool>* wanted,
           ScanOrder order = ScanOrder::kAscending, std::int64_t limit = -1)
       : c_(c), t_(t), access_(access), wanted_(wanted) {
+    if (access.uses_index()) {
+      index_table_ = &t.indexes[static_cast<std::size_t>(access.index.position)];
+      covering_ = access.index.covering;
+      if (!access.index.ranges.empty()) range_ = access.index.ranges[0];
+      return;  // in index order: an ORDER BY is sorted (scan_order), a LIMIT keeps normal batches
+    }
     if (access.all()) {
       range_ = KeyRange::all();
     } else {
@@ -169,21 +192,13 @@ class Scanner {
 
   // The next row: true, or false at the end.
   Result<bool> next(Row* row) {
-    // A ROLLBACK that kept reads (M5-6), or a ROLLBACK TO (M6-6), since the
-    // batch came: its unread rows may hold writes taken back. Drop them and
-    // read on from right after the last row returned, as SQLite re-seeks its
-    // cursor in the rolled-back tree (sqlite3BtreeTripAllCursors).
-    if (cursor_ && cursor_->rollbacks() != rollbacks_seen_) {
-      rollbacks_seen_ = cursor_->rollbacks();
-      rows_.clear();
-      index_ = 0;
-      done_ = false;
-      cursor_->restart(last_key_ ? range_.resume_after(*last_key_) : range_);
-    }
+    restart_after_rollback();
     for (;;) {
       if (index_ < rows_.size()) {
         const VersionedTable::Row& r = rows_[index_++];
         last_key_ = r.key;
+        if (index_table_ != nullptr && !drained_) last_index_key_ = row_index_keys_[index_ - 1];
+        if (covering_) return entry_row(r, row);
         if (t_.rows == nullptr) {
           const Result<catalog::CatalogEntry> entry = catalog::decode_entry(r.value);
           if (!entry.ok()) return entry.status();
@@ -212,6 +227,7 @@ class Scanner {
       catalog_ = catalog.value();
       return scan_batch(catalog_->table());
     }
+    if (index_table_ != nullptr) return load_index();
     if (access_.low == access_.high) {  // a point: one read
       done_ = true;
       const std::string key = encode_rowid(access_.low);
@@ -222,6 +238,156 @@ class Scanner {
     }
     return scan_batch(*t_.rows);
   }
+
+ public:
+  // A ROLLBACK that kept reads (M5-6), or a ROLLBACK TO (M6-6), since the
+  // batch came: its unread rows may hold writes taken back. Drop them and
+  // read on from right after the last row returned, as SQLite re-seeks its
+  // cursor in the rolled-back tree (sqlite3BtreeTripAllCursors). Through an
+  // index: after the last entry returned, in the current range (the rows
+  // buffered all came from it, see load_index), which is not left yet.
+  void restart_after_rollback() {
+    if (!cursor_ || cursor_->rollbacks() == rollbacks_seen_) return;
+    rollbacks_seen_ = cursor_->rollbacks();
+    rows_.clear();
+    row_index_keys_.clear();
+    index_ = 0;
+    done_ = false;
+    range_done_ = false;
+    const std::optional<std::string>& last = index_table_ != nullptr ? last_index_key_ : last_key_;
+    cursor_->restart(last ? range_.resume_after(*last) : range_);
+  }
+
+  // Before its transaction commits (M6-5c-1; ADR-0011 "Reads"): a scan
+  // through an index reads the rest of its rows now, through the still
+  // active transaction, so that the rest of its index range and each row it
+  // leads to are validated by the commit, and serves them afterwards (the
+  // state at the commit point, as a cursor's is). Nothing for other scans:
+  // their cursor goes on by itself.
+  Status drain() {
+    if (index_table_ == nullptr || drained_ || access_.empty) return Status::Ok();
+    restart_after_rollback();  // a ROLLBACK TO since the batch: its rows are not to be kept
+    std::vector<VersionedTable::Row> rest(rows_.begin() + static_cast<std::ptrdiff_t>(index_), rows_.end());
+    // Within the result buffer a sort has (Buffered): past it the SELECT
+    // fails, and the session aborts it, as after any failure to drain.
+    const std::uint64_t limit = std::max(c_.max_result_buffer, c_.max_value_size);
+    std::uint64_t used = 0;
+    for (const VersionedTable::Row& r : rest) used += 16 + r.key.size() + r.value.size();
+    while (!done_) {
+      if (used > limit) return kResultBufferFull;
+      const Status loaded = load();
+      if (!loaded.ok()) return loaded;
+      for (VersionedTable::Row& r : rows_) {
+        used += 16 + r.key.size() + r.value.size();
+        rest.push_back(std::move(r));
+      }
+    }
+    if (used > limit) return kResultBufferFull;
+    finish_drain(std::move(rest));
+    return Status::Ok();
+  }
+
+  // Before its transaction rolls back while the statement reads on (M5-6;
+  // M6-5c-1): a scan through an index reads the rest of its rows now as its
+  // snapshot holds them, without the transaction's own writes (which the
+  // rollback takes back), from right after the last entry it returned, so
+  // that it never uses the transaction again; within the result buffer, as
+  // drain(). Nothing for other scans: their cursor reads the snapshot on.
+  Status drain_snapshot() {
+    if (index_table_ == nullptr || drained_ || access_.empty) return Status::Ok();
+    const Timestamp snapshot = c_.txn->snapshot();
+    const std::uint64_t limit = std::max(c_.max_result_buffer, c_.max_value_size);
+    std::uint64_t used = 0;
+    std::vector<VersionedTable::Row> rest;
+    const std::vector<KeyRange>& ranges = access_.index.ranges;
+    for (std::size_t r = range_index_; r < ranges.size(); ++r) {
+      KeyRange range = r == range_index_ && last_index_key_ ? range_.resume_after(*last_index_key_) : ranges[r];
+      if (r == range_index_ && !last_index_key_) range = range_;
+      for (;;) {
+        VersionedTable::ScanBatch batch = index_table_->table->scan(range, snapshot, kBatch);
+        if (!batch.error.ok()) return batch.error;
+        for (VersionedTable::Row& entry : batch.rows) {
+          Result<std::optional<VersionedTable::Row>> row = row_of(entry, snapshot);
+          if (!row.ok()) return row.status();
+          if (!row.value()) continue;
+          used += 16 + row.value()->key.size() + row.value()->value.size();
+          if (used > limit) return kResultBufferFull;
+          rest.push_back(std::move(*row.value()));
+        }
+        if (!batch.more) break;
+        range = range.resume_after(batch.resume_key);
+      }
+    }
+    finish_drain(std::move(rest));
+    return Status::Ok();
+  }
+
+ private:
+  // The rows a drain read become the rest of the scan.
+  void finish_drain(std::vector<VersionedTable::Row> rest) noexcept {
+    rows_ = std::move(rest);
+    row_index_keys_.clear();
+    index_ = 0;
+    drained_ = true;
+    done_ = true;
+    cursor_.reset();  // its transaction is ending: it would only restart from the snapshot
+  }
+
+  // The row an index entry leads to, at `snapshot` (no own writes, nothing
+  // recorded): the entry itself when the index covers the statement.
+  Result<std::optional<VersionedTable::Row>> row_of(VersionedTable::Row& entry, Timestamp snapshot) {
+    if (covering_) return std::optional<VersionedTable::Row>(std::move(entry));
+    Result<std::int64_t> rowid = rowid_of_entry(entry.key);
+    if (!rowid.ok()) return rowid.status();
+    std::string key = encode_rowid(rowid.value());
+    Lookup found = t_.rows->get(key, snapshot);
+    if (!found.error.ok()) return found.error;
+    if (!found.found) return std::optional<VersionedTable::Row>();
+    return std::optional<VersionedTable::Row>(VersionedTable::Row{std::move(key), std::move(found.value), 0});
+  }
+
+  // The rowid an index entry's key ends with.
+  Result<std::int64_t> rowid_of_entry(std::string_view key) const {
+    const Result<std::vector<Value>> values = sqlite_format::decode_index_key(key, index_table_->definition.key);
+    if (!values.ok()) return values.status();
+    if (values.value().empty() || values.value().back().type != Value::Type::kInteger) return kCorruptIndexEntry;
+    return values.value().back().integer;
+  }
+
+  // A covering index's entry as the row (M6-5c-1): its record holds the
+  // index's columns as written (the key folds NOCASE and RTRIM text), then
+  // the rowid; the statement reads no other column. A REAL column's
+  // integral value, stored as an integer there too, reads as REAL, as
+  // decode_row reads it (OP_RealAffinity after a covering index's column).
+  Result<bool> entry_row(const VersionedTable::Row& entry, Row* row) const {
+    Result<std::vector<Value>> values =
+        sqlite_format::decode_record(reinterpret_cast<const std::uint8_t*>(entry.value.data()), entry.value.size());
+    if (!values.ok()) return values.status();
+    const IndexDefinition& index = index_table_->definition;
+    if (values.value().size() != index.columns.size() + 1 || values.value().back().type != Value::Type::kInteger) {
+      return kCorruptIndexEntry;
+    }
+    row->rowid = values.value().back().integer;
+    row->columns.assign(t_.table->columns.size(), Value::null());
+    for (std::size_t i = 0; i < index.columns.size(); ++i) {
+      const int c = index.columns[i];
+      if (c < 0) continue;
+      Value& v = row->columns[static_cast<std::size_t>(c)];
+      v = std::move(values.value()[i]);
+      if (t_.table->columns[static_cast<std::size_t>(c)].affinity == sql::Affinity::kReal &&
+          v.type == Value::Type::kInteger) {
+        v = Value::of_real(static_cast<double>(v.integer));
+      }
+    }
+    if (t_.table->rowid_alias >= 0) {
+      row->columns[static_cast<std::size_t>(t_.table->rowid_alias)] = Value::of_integer(row->rowid);
+    }
+    return true;
+  }
+
+ public:
+
+ private:
 
   // A batch through a cursor (ADR-0001 "Statements and cursors"): each
   // batch is validated like a scan, and a SELECT still reading when its
@@ -236,6 +402,52 @@ class Scanner {
     if (!batch.ok()) return batch.status();
     rows_ = std::move(batch.value().rows);
     if (!batch.value().more) done_ = true;
+    return Status::Ok();
+  }
+
+  // Through an index: the next batch of its entries and the rows they lead
+  // to. A range is left only when a load finds it ended, so the rows
+  // buffered always come from the current range (a rollback restarts it).
+  Status load_index() {
+    row_index_keys_.clear();
+    const std::vector<KeyRange>& ranges = access_.index.ranges;
+    while (rows_.empty()) {
+      if (range_done_) {
+        if (++range_index_ >= ranges.size()) {
+          done_ = true;
+          return Status::Ok();
+        }
+        range_ = ranges[range_index_];
+        cursor_.reset();
+        last_index_key_.reset();
+        range_done_ = false;
+      }
+      if (!cursor_) {
+        Result<std::unique_ptr<Cursor>> opened = c_.txn->open_cursor(*index_table_->table, range_);
+        if (!opened.ok()) return opened.status();
+        cursor_ = std::move(opened).value();
+        rollbacks_seen_ = cursor_->rollbacks();
+      }
+      Result<VersionedTable::ScanBatch> batch = cursor_->next(batch_size_);
+      if (!batch.ok()) return batch.status();
+      for (VersionedTable::Row& entry : batch.value().rows) {
+        if (covering_) {  // the entry holds every column read: no read of the table
+          std::string index_key = entry.key;
+          rows_.push_back(std::move(entry));
+          row_index_keys_.push_back(std::move(index_key));
+          continue;
+        }
+        const Result<std::int64_t> rowid = rowid_of_entry(entry.key);
+        if (!rowid.ok()) return rowid.status();
+        std::string key = encode_rowid(rowid.value());
+        Result<Lookup> found = c_.txn->get(*t_.rows, key);
+        if (!found.ok()) return found.status();
+        if (!found.value().found) continue;  // not in this transaction's view
+        rows_.push_back(VersionedTable::Row{std::move(key), std::move(found.value().value), 0});
+        row_index_keys_.push_back(std::move(entry.key));
+      }
+      if (!batch.value().more) range_done_ = true;
+    }
     return Status::Ok();
   }
 
@@ -258,6 +470,15 @@ class Scanner {
   catalog::Catalog* catalog_ = nullptr;
   std::unique_ptr<Cursor> cursor_;
   std::vector<VersionedTable::Row> rows_;
+  // Through an index (M6-5c-1): the index, the current range's position,
+  // each buffered row's index key, the last one returned.
+  const ResolvedIndex* index_table_ = nullptr;
+  bool covering_ = false;  // its entries hold every column read (M6-5c-1)
+  std::size_t range_index_ = 0;
+  bool range_done_ = false;
+  bool drained_ = false;
+  std::vector<std::string> row_index_keys_;
+  std::optional<std::string> last_index_key_;
   std::size_t index_ = 0;
   bool done_ = false;
 };
@@ -335,7 +556,13 @@ class SelectQuery final : public Query {
       Result<TableRows> t = open_rows(c_, *select_.table);
       if (!t.ok()) return t.status();
       table_ = t.value();
-      const Result<Access> access = plan_access(*c_.statement, *c_.bound, &select_.results, select_.where, evaluator_);
+      PlanTable plan = plan_table(c_, table_, select_.not_indexed, false);
+      if (!select_.order_by.empty() && !select_.table->schema_table) {
+        plan.rowid_order_sorts = scan_order(*c_.statement, *c_.bound, *select_.table, select_.results, select_.where,
+                                            select_.order_by, Access()) != ScanOrder::kNone;
+      }
+      const Result<Access> access =
+          plan_access(*c_.statement, *c_.bound, &select_.results, select_.where, evaluator_, &plan);
       if (!access.ok()) return access.status();
       wanted_ = used_columns(*c_.bound, select_.table->columns.size());
       // sqlite_schema's entries are not read in rowid order: always sorted.
@@ -353,6 +580,10 @@ class SelectQuery final : public Query {
     if (select_.order_by.empty() || order != ScanOrder::kNone) return Status::Ok();
     return sort();
   }
+
+  // Nothing to read when no row is left to return (a LIMIT used up).
+  Status before_commit() override { return scanner_ && limit_ != 0 ? scanner_->drain() : Status::Ok(); }
+  Status before_rollback() override { return scanner_ && limit_ != 0 ? scanner_->drain_snapshot() : Status::Ok(); }
 
   Result<bool> next(std::vector<Value>* out) override {
     if (sorted_) {
@@ -867,11 +1098,14 @@ Status insert_rows(const Context& c, WriteResult* out) {
   return Status::Ok();
 }
 
-// The rowids of the rows WHERE matches, in ascending order.
-Status matching_rowids(const Context& c, const TableRows& t, ExprId where, Evaluator& evaluator,
-                       std::vector<std::int64_t>* out) {
-  const Result<Access> access = plan_access(*c.statement, *c.bound, nullptr, where, evaluator);
+// The rowids of the rows WHERE matches, in the order the access path reads
+// them (rowid order, or an index's through one, as SQLite visits them).
+Status matching_rowids(const Context& c, const TableRows& t, ExprId where, bool not_indexed, Evaluator& evaluator,
+                       std::vector<std::int64_t>* out, Access* used = nullptr) {
+  const PlanTable plan = plan_table(c, t, not_indexed, true);
+  const Result<Access> access = plan_access(*c.statement, *c.bound, nullptr, where, evaluator, &plan);
   if (!access.ok()) return access.status();
+  if (used != nullptr) *used = access.value();
   const std::vector<bool> wanted = used_columns(*c.bound, t.table->columns.size());
   Scanner scanner(c, t, access.value(), &wanted);
   Buffered room(c);
@@ -905,8 +1139,21 @@ Status update_rows(const Context& c, WriteResult* out) {
   evaluator.set_clock(&clock);
   RowConstraints constraints(c, up.table, &clock);
   std::vector<std::int64_t> rowids;
-  Status status = matching_rowids(c, t, up.where, evaluator, &rowids);
+  Access access;
+  Status status = matching_rowids(c, t, up.where, up.not_indexed, evaluator, &rowids, &access);
   if (!status.ok()) return status;
+  // The order SQLite updates in (update.c): the order read when it updates
+  // in one pass (ONEPASS_MULTI), else ascending rowids (its RowSet). No
+  // one pass when the rowid changes, or any column of the index the rows
+  // were read through (its cursor would move under the loop).
+  if (access.uses_index()) {
+    bool one_pass = up.rowid_value == sql::kNoExpr;
+    for (const int column : t.indexes[static_cast<std::size_t>(access.index.position)].definition.columns) {
+      if (column >= 0 && up.column_values[static_cast<std::size_t>(column)] != sql::kNoExpr) one_pass = false;
+      if (column < 0 && up.rowid_value != sql::kNoExpr) one_pass = false;
+    }
+    if (!one_pass) std::sort(rowids.begin(), rowids.end());
+  }
   for (const std::int64_t rowid : rowids) {
     status = check_interrupt(c);
     if (!status.ok()) return status;
@@ -967,7 +1214,7 @@ Status delete_rows(const Context& c, WriteResult* out) {
   evaluator.set_max_value_size(c.max_value_size);
   evaluator.set_nondeterministic_flag(c.nondeterministic);
   std::vector<std::int64_t> rowids;
-  Status status = matching_rowids(c, t, del.where, evaluator, &rowids);
+  Status status = matching_rowids(c, t, del.where, del.not_indexed, evaluator, &rowids);
   if (!status.ok()) return status;
   Row row;  // a row with indexes is read again for its entries' keys
   for (const std::int64_t rowid : rowids) {

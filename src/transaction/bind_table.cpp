@@ -40,6 +40,7 @@ sql::BindTable bind_table_of_schema(const schemadef::TableSchema& schema) {
     column.collation = c.collation;
     column.has_default = c.has_default;
     column.not_null = c.not_null;
+    column.size_estimate = sql::size_estimate_of_type(c.declared_type);
     t.columns.push_back(std::move(column));
   }
   return t;

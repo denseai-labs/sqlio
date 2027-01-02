@@ -654,6 +654,7 @@ class Binder {
       Result<BindTable> t = table(s.from);
       if (!t.ok()) return t.status();
       out->table = std::move(t).value();
+      out->not_indexed = s.from.not_indexed;
     }
     const BindTable* t = out->table ? &*out->table : nullptr;
     table_of_ = t;
@@ -871,6 +872,7 @@ class Binder {
     Result<BindTable> t = table(up.table);
     if (!t.ok()) return t.status();
     out.table = std::move(t).value();
+    out.not_indexed = up.table.not_indexed;
     Status status = writable(out.table, false);
     if (!status.ok()) return status;
     table_of_ = &out.table;
@@ -900,6 +902,7 @@ class Binder {
     Result<BindTable> t = table(del.table);
     if (!t.ok()) return t.status();
     out.table = std::move(t).value();
+    out.not_indexed = del.table.not_indexed;
     Status status = writable(out.table, true);
     if (!status.ok()) return status;
     table_of_ = &out.table;

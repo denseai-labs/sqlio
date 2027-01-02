@@ -83,7 +83,7 @@ struct TableName {
   std::string name;
   std::string alias;   // SELECT ... FROM t alias
   Span span;           // the name as written (schema included)
-  bool not_indexed = false;  // NOT INDEXED (M6-5b): sqlio reads no index before M6-5c anyway
+  bool not_indexed = false;  // NOT INDEXED (M6-5b): no index path (M6-5c-1)
 };
 
 struct ResultColumn {

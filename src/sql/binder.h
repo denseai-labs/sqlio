@@ -58,6 +58,7 @@ struct BindColumn {
   std::string collation = "BINARY";  // as declared; BINARY, NOCASE or RTRIM in any case
   bool has_default = false;          // DEFAULT (its expression: TableConstraints::defaults)
   bool not_null = false;             // NOT NULL (ignored on the INTEGER PRIMARY KEY, as in SQLite)
+  int size_estimate = 1;             // SQLite's szEst (size_estimate_of_type), for the planner (M6-5c-1)
 };
 
 struct TableConstraints;
@@ -165,6 +166,7 @@ struct OrderItem {
 
 struct BoundSelect {
   std::optional<BindTable> table;
+  bool not_indexed = false;  // FROM t NOT INDEXED: no index path (M6-5c-1)
   std::vector<ResultItem> results;
   ExprId where = kNoExpr;
   std::vector<OrderItem> order_by;
@@ -183,6 +185,7 @@ struct BoundInsert {
 
 struct BoundUpdate {
   BindTable table;
+  bool not_indexed = false;
   std::vector<ExprId> column_values;  // for each column: its new value, or kNoExpr
   ExprId rowid_value = kNoExpr;       // SET of the rowid (or the INTEGER PRIMARY KEY)
   ExprId where = kNoExpr;
@@ -190,6 +193,7 @@ struct BoundUpdate {
 
 struct BoundDelete {
   BindTable table;
+  bool not_indexed = false;
   ExprId where = kNoExpr;
 };
 

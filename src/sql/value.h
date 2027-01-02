@@ -42,6 +42,18 @@ bool is_numeric(Affinity affinity) noexcept;
 // the caller's, since an empty CAST type name is NUMERIC.
 Affinity affinity_of_type(std::string_view type_name) noexcept;
 
+// SQLite's estimate of a column's size from its declared type
+// (sqlite3AffinityType's szEst; 1 without a type, sqlite3AddColumn),
+// scaled so that an integer is 1: 5 for TEXT, CLOB, BLOB, n/4 + 1 for
+// CHAR(n) and BLOB(n), 1 for numeric types; at most 255. The planner
+// compares index and table widths with it (M6-5c-1).
+int size_estimate_of_type(std::string_view type_name) noexcept;
+
+// sqlite3LogEst: about 10 times log2(x), as SQLite's planner costs.
+int log_estimate(std::uint64_t x) noexcept;
+// sqlite3LogEstAdd: the LogEst of the sum of two LogEst values.
+int log_estimate_add(int a, int b) noexcept;
+
 // The value a column of `affinity` stores (applyAffinity, then OP_Affinity's
 // REAL step): see the spec's §3.3. A REAL column's value is REAL whenever it
 // is a number; SQLite may write an integral one as an integer on disk, but

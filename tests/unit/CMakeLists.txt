@@ -47,6 +47,7 @@ add_executable(sqlio_unit_tests
   capi/functions_test.cpp
   capi/indexed_read_test.cpp
   capi/constraints_test.cpp
+  capi/index_access_test.cpp
   capi/index_write_test.cpp
   capi/parameters_test.cpp
   capi/pragma_test.cpp

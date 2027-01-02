@@ -109,6 +109,14 @@ class Query {
   virtual ~Query() = default;
   // The next row into `row`: true, or false once there are no more.
   virtual Result<bool> next(std::vector<Value>* row) = 0;
+  // Called before its transaction commits while it may still read (M6-5c-1;
+  // ADR-0011 "Reads"): a read through an index reads the rest of its rows
+  // now, so that the commit validates them, and returns them afterwards.
+  virtual Status before_commit() { return Status::Ok(); }
+  // Called before its transaction rolls back while it reads on (M5-6): a
+  // read through an index reads the rest as its snapshot holds them now,
+  // so that it never uses the transaction again.
+  virtual Status before_rollback() { return Status::Ok(); }
 };
 
 Result<std::unique_ptr<Query>> run_select(const Context& context);
