@@ -162,10 +162,6 @@ TEST(IndexAccessDifferentialTest, OnlyTheChosenPathsValuesAreEvaluatedFirst) {
   // is evaluated first.
   same(d, "SELECT id FROM e0 WHERE q > NULL AND q < " + fails);
   same(d, "SELECT id FROM e0 WHERE q < NULL AND q > " + fails);
-  // Known difference (spec §5, M6-5c-2): SQLite evaluates the end bound
-  // only after the seek found an entry; on an empty index it raises no
-  // error where sqlio does. Pinned so that fixing it shows here.
-  EXPECT_EQ(d.run("SELECT id FROM e0 WHERE q < " + fails).verdict, Verdict::kDifferent);
   for (const std::string& where :
        {"s = " + fails + " AND p = 2",        // a UNIQUE equality is one row: e0_s, not the newer e0_p
         "p IS NULL AND q = " + fails,         // = before IS NULL (twice the rows): e0_q
@@ -174,6 +170,61 @@ TEST(IndexAccessDifferentialTest, OnlyTheChosenPathsValuesAreEvaluatedFirst) {
         "q = 1 AND p = " + fails}) {          // of equal cost the newest: e0_p
     same(d, "SELECT id FROM " + std::string(where[0] == 'b' ? "z" : "e0") + " WHERE " + where);
   }
+}
+
+// A range's end bound is evaluated only once the seek to its start found
+// an entry (M6-5c-2), in the index or the table: on an empty one, or past
+// its last entry, not at all; a NULL end makes the range empty. The start
+// bound always is (the upper one on a DESC column or in reverse).
+TEST(IndexAccessDifferentialTest, TheEndBoundIsEvaluatedAfterTheSeek) {
+  SqlDifferential d;
+  const std::string fails = "abs(-9223372036854775808)";
+  same(d, "CREATE TABLE e(id INTEGER PRIMARY KEY, p, q, b TEXT, c); CREATE INDEX e_q ON e(q);"
+          "CREATE INDEX e_pq ON e(p, q); CREATE INDEX e_bc ON e(b, c DESC);");
+  const std::pair<std::string, Verdict> empty[] = {
+      {"SELECT id FROM e WHERE q < " + fails, Verdict::kSame},
+      {"SELECT id FROM e WHERE q > 1 AND q < " + fails, Verdict::kSame},
+      {"SELECT id FROM e WHERE q > " + fails + " AND q < 1", Verdict::kBothFailed},  // the start
+      {"SELECT id FROM e WHERE b = 'x' AND c > " + fails, Verdict::kSame},           // DESC: the end
+      {"SELECT id FROM e WHERE b = 'x' AND c < " + fails, Verdict::kBothFailed},     // DESC: the start
+      {"SELECT id FROM e WHERE p IN (1, 2) AND q < " + fails, Verdict::kSame},
+      {"SELECT id FROM e WHERE rowid > 5 AND rowid < " + fails, Verdict::kSame},
+      {"SELECT id FROM e WHERE rowid < " + fails, Verdict::kSame},
+      {"SELECT id FROM e WHERE rowid > 5 AND rowid > " + fails, Verdict::kSame},   // a filter: not the loop's
+      {"SELECT id FROM e WHERE rowid IN (1, 2) AND rowid > " + fails, Verdict::kSame},
+      {"SELECT id FROM e WHERE rowid IN (1, " + fails + ")", Verdict::kBothFailed},  // IN values first
+      {"SELECT id FROM e WHERE rowid > " + fails + " ORDER BY rowid DESC", Verdict::kSame},  // reverse: the end
+      {"SELECT id FROM e WHERE rowid < " + fails + " ORDER BY rowid DESC", Verdict::kBothFailed},
+  };
+  for (const auto& [statement, verdict] : empty) {
+    const SqlDifferential::Result r = d.run(statement);
+    EXPECT_EQ(r.verdict, verdict) << statement << ": " << r.detail;
+  }
+  same(d, "INSERT INTO e VALUES (100, 1, 100, 'x', 5);");
+  const std::pair<std::string, Verdict> one_row[] = {
+      {"SELECT id FROM e WHERE q > 5 AND q < " + fails, Verdict::kBothFailed},   // an entry after the start
+      {"SELECT id FROM e WHERE q > 150 AND q < " + fails, Verdict::kSame},       // none: not evaluated
+      {"SELECT id FROM e WHERE q > 5 AND q < NULL", Verdict::kSame},
+      {"SELECT id FROM e WHERE b = 'x' AND c > " + fails, Verdict::kBothFailed},
+      {"SELECT id FROM e WHERE p IN (1, 2) AND q < " + fails, Verdict::kBothFailed},
+      {"SELECT id FROM e WHERE p IN (5, 6) AND q < " + fails, Verdict::kSame},
+      {"SELECT id FROM e WHERE rowid > 5 AND rowid < " + fails, Verdict::kBothFailed},
+      {"SELECT id FROM e WHERE rowid > 500 AND rowid < " + fails, Verdict::kSame},
+      {"SELECT id FROM e WHERE rowid > " + fails + " ORDER BY rowid DESC", Verdict::kBothFailed},
+  };
+  for (const auto& [statement, verdict] : one_row) {
+    const SqlDifferential::Result r = d.run(statement);
+    EXPECT_EQ(r.verdict, verdict) << statement << ": " << r.detail;
+  }
+  // UPDATE and DELETE read the same way.
+  same(d, "UPDATE e SET c = 1 WHERE q > 150 AND q < " + fails + "; DELETE FROM e WHERE rowid > 500 AND rowid < " + fails +
+          "; UPDATE e SET c = 2 WHERE q > 5 AND q < " + fails);
+  // Keys moved away before the range leave removed entries in front of
+  // the ones that remain: the seek still finds these.
+  same(d, "INSERT INTO e VALUES (15, 2, 15, 'y', 1), (18, 3, 18, 'y', 1); UPDATE e SET id = id + 1, q = q + 1;"
+          "UPDATE e SET c = 9 WHERE id BETWEEN 10 AND 19; UPDATE e SET c = 8 WHERE q > 10 AND q < 20;"
+          "BEGIN; DELETE FROM e WHERE id = 16; SELECT id FROM e WHERE id > 10 AND id < 30;"
+          "SELECT id FROM e WHERE q > 10 AND q < 30; COMMIT; SELECT id, c FROM e;");
 }
 
 // The loops SQLite keeps, seen on empty tables through which values are

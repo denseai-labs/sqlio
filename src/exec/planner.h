@@ -18,6 +18,7 @@
 #include "storage/schema.h"
 
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <vector>
 
@@ -36,6 +37,12 @@ struct IndexAccess {
   // The index holds every column the statement reads: its entries are the
   // rows, the table not read.
   bool covering = false;
+  // When set, the ranges have no end yet (M6-5c-2): SQLite evaluates a
+  // range's end bound only after its seek found an entry. The scanner calls
+  // it once, when the index has an entry at or after the first range's
+  // start; it evaluates the bound and gives each range its end, dropping
+  // those left empty (all of them for a NULL bound).
+  std::function<Status(std::vector<KeyRange>*)> end_bound;
 };
 
 struct Access {
@@ -46,10 +53,16 @@ struct Access {
   std::int64_t low = std::numeric_limits<std::int64_t>::min();
   std::int64_t high = std::numeric_limits<std::int64_t>::max();
   IndexAccess index;
+  // The rowid loop's range bounds, evaluated by the scanner (M6-5c-2): the
+  // one the seek starts from first (the lower, or the upper in reverse),
+  // the other only when the seek found a row, as SQLite codes its IPK
+  // range; each narrows low and high, or makes the access empty.
+  std::function<Status(Access*)> rowid_lower;
+  std::function<Status(Access*)> rowid_upper;
   bool uses_index() const noexcept { return index.position >= 0; }
   bool all() const noexcept {
-    return !empty && !uses_index() && low == std::numeric_limits<std::int64_t>::min() &&
-           high == std::numeric_limits<std::int64_t>::max();
+    return !empty && !uses_index() && !rowid_lower && !rowid_upper &&
+           low == std::numeric_limits<std::int64_t>::min() && high == std::numeric_limits<std::int64_t>::max();
   }
 };
 

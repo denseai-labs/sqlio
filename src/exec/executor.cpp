@@ -178,14 +178,10 @@ class Scanner {
       if (!access.index.ranges.empty()) range_ = access.index.ranges[0];
       return;  // in index order: an ORDER BY is sorted (scan_order), a LIMIT keeps normal batches
     }
-    if (access.all()) {
-      range_ = KeyRange::all();
-    } else {
-      range_.start = encode_rowid(access.low);
-      if (access.high != std::numeric_limits<std::int64_t>::max()) range_.end = encode_rowid(access.high + 1);
-    }
-    range_.reverse = order == ScanOrder::kDescending;
-    if (range_.reverse && limit > 0 && limit < static_cast<std::int64_t>(kBatch)) {
+    reverse_ = order == ScanOrder::kDescending;
+    bounds_pending_ = access.rowid_lower || access.rowid_upper;
+    set_rowid_range();
+    if (reverse_ && limit > 0 && limit < static_cast<std::int64_t>(kBatch)) {
       batch_size_ = static_cast<std::size_t>(limit);
     }
   }
@@ -228,6 +224,11 @@ class Scanner {
       return scan_batch(catalog_->table());
     }
     if (index_table_ != nullptr) return load_index();
+    if (bounds_pending_) {
+      const Status resolved = resolve_rowid_bounds();
+      if (!resolved.ok()) return resolved;
+      if (done_) return Status::Ok();
+    }
     if (access_.low == access_.high) {  // a point: one read
       done_ = true;
       const std::string key = encode_rowid(access_.low);
@@ -392,6 +393,61 @@ class Scanner {
   // A batch through a cursor (ADR-0001 "Statements and cursors"): each
   // batch is validated like a scan, and a SELECT still reading when its
   // transaction commits goes on with the state at the commit point.
+  // The rowid range from low and high, in the scan's direction.
+  void set_rowid_range() {
+    range_ = KeyRange::all();
+    if (!access_.all()) {
+      range_.start = encode_rowid(access_.low);
+      if (access_.high != std::numeric_limits<std::int64_t>::max()) range_.end = encode_rowid(access_.high + 1);
+    }
+    range_.reverse = reverse_;
+  }
+
+  // Whether `table` holds an entry in `range` (its first one, read as any
+  // read, so the commit validates what was seen). A batch may come back
+  // empty with more to read (entries this transaction removed).
+  Result<bool> any_in(VersionedTable& table, const KeyRange& range) {
+    Result<std::unique_ptr<Cursor>> opened = c_.txn->open_cursor(table, range);
+    if (!opened.ok()) return opened.status();
+    for (;;) {
+      Result<VersionedTable::ScanBatch> batch = opened.value()->next(1);
+      if (!batch.ok()) return batch.status();
+      if (!batch.value().rows.empty()) return true;
+      if (!batch.value().more) return false;
+    }
+  }
+
+  // The rowid loop's bounds (M6-5c-2), before the first read: the one the
+  // seek starts from (the lower, the upper in reverse), then, only when the
+  // seek finds a row, the other, as SQLite's IPK range evaluates its end
+  // after OP_SeekGE.
+  Status resolve_rowid_bounds() {
+    bounds_pending_ = false;
+    const std::function<Status(Access*)>& first = reverse_ ? access_.rowid_upper : access_.rowid_lower;
+    const std::function<Status(Access*)>& second = reverse_ ? access_.rowid_lower : access_.rowid_upper;
+    if (first) {
+      const Status s = first(&access_);
+      if (!s.ok()) return s;
+    }
+    if (!access_.empty && second) {
+      set_rowid_range();  // from the start, open on the end's side
+      Result<bool> any = any_in(*t_.rows, range_);
+      if (!any.ok()) return any.status();
+      if (!any.value()) {
+        done_ = true;
+        return Status::Ok();
+      }
+      const Status s = second(&access_);
+      if (!s.ok()) return s;
+    }
+    if (access_.empty) {
+      done_ = true;
+      return Status::Ok();
+    }
+    set_rowid_range();
+    return Status::Ok();
+  }
+
   Status scan_batch(VersionedTable& table) {
     if (!cursor_) {
       Result<std::unique_ptr<Cursor>> opened = c_.txn->open_cursor(table, range_);
@@ -421,6 +477,27 @@ class Scanner {
         cursor_.reset();
         last_index_key_.reset();
         range_done_ = false;
+      }
+      if (!cursor_ && access_.index.end_bound && range_index_ == 0) {
+        // The end bound only once the seek found an entry (M6-5c-2): none
+        // at or after the first range's start, no row and no evaluation.
+        KeyRange from = ranges[0];
+        from.end.reset();
+        Result<bool> any = any_in(*index_table_->table, from);
+        if (!any.ok()) return any.status();
+        std::function<Status(std::vector<KeyRange>*)> end_bound = std::move(access_.index.end_bound);
+        access_.index.end_bound = nullptr;
+        if (!any.value()) {
+          done_ = true;
+          return Status::Ok();
+        }
+        const Status bounded = end_bound(&access_.index.ranges);
+        if (!bounded.ok()) return bounded;
+        if (ranges.empty()) {
+          done_ = true;
+          return Status::Ok();
+        }
+        range_ = ranges[0];
       }
       if (!cursor_) {
         Result<std::unique_ptr<Cursor>> opened = c_.txn->open_cursor(*index_table_->table, range_);
@@ -473,6 +550,8 @@ class Scanner {
   // Through an index (M6-5c-1): the index, the current range's position,
   // each buffered row's index key, the last one returned.
   const ResolvedIndex* index_table_ = nullptr;
+  bool reverse_ = false;         // a rowid scan in descending order
+  bool bounds_pending_ = false;  // the rowid loop's bounds not evaluated yet (M6-5c-2)
   bool covering_ = false;  // its entries hold every column read (M6-5c-1)
   std::size_t range_index_ = 0;
   bool range_done_ = false;

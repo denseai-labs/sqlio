@@ -113,6 +113,7 @@ class Planner {
     // rowid's loops are among the candidates; a rowid IN list's, when it
     // wins, reads the table in rowid order, the order of SQLite's sorted IN
     // values, the WHERE deciding each row.)
+    build_terms(terms);
     const std::optional<IndexPlan> plan = best_index(terms, rowid_in_values(terms));
     if (plan) {
       if (plan->full_scan) {
@@ -122,6 +123,16 @@ class Planner {
         return access;
       }
       return index_access(*plan);
+    }
+    // The rowid's loop (M6-5c-2): only its terms bound the reading, the
+    // others are the WHERE's; an IN list's values evaluated before the
+    // first row, a range's start bound before the seek and its end bound
+    // after it, when it found a row (the scanner, which knows the
+    // direction). A rowid = keeps every rowid bound evaluated first: SQLite
+    // puts its value in the others (constant propagation, roadmap M6-5e).
+    if (table_ != nullptr && table_->table != nullptr) {
+      const RowidLoop loop = rowid_loop();
+      if (loop.eq == nullptr) return rowid_access(loop, std::move(access));
     }
     for (const Bound& bound : chosen) {
       // A bound that calls a function registered without
@@ -324,6 +335,91 @@ class Planner {
     }
   };
 
+  // The column terms of the WHERE's terms, BETWEEN's virtual ones last.
+  void build_terms(const std::vector<ExprId>& where_terms) {
+    terms_.clear();
+    if (table_ == nullptr || table_->table == nullptr) return;
+    std::vector<ColumnTerm> virtual_terms;
+    for (const ExprId id : where_terms) column_terms(id, &terms_, &virtual_terms);
+    terms_.insert(terms_.end(), virtual_terms.begin(), virtual_terms.end());
+  }
+
+  // The rowid loop SQLite keeps (its IPK loops, inserted in this order, the
+  // cheapest kept, of equal cost the fewer rows, then the first): a rowid =
+  // or IS (whereShortCut), else the full scan, then for each term an IN
+  // list, a lower bound and with it the first upper one, or an upper bound.
+  struct RowidLoop {
+    const ColumnTerm* eq = nullptr;
+    const ColumnTerm* in = nullptr;
+    const ColumnTerm* lower = nullptr;
+    const ColumnTerm* upper = nullptr;
+  };
+  RowidLoop rowid_loop() const {
+    RowidLoop best;
+    for (const ColumnTerm& t : terms_) {
+      if (t.column == kRowid && t.op == Tk::kEq && !t.is_null) {
+        best.eq = &t;
+        return best;
+      }
+    }
+    int best_cost = kRowEstimate + 16;
+    int best_rows = kRowEstimate;
+    const auto consider = [&](const RowidLoop& loop, int cost, int rows) {
+      if (cost < best_cost || (cost == best_cost && rows < best_rows)) {
+        best = loop;
+        best_cost = cost;
+        best_rows = rows;
+      }
+    };
+    for (const ColumnTerm& t : terms_) {
+      if (t.column != kRowid || t.is_null) continue;
+      RowidLoop loop;
+      if (t.op == Tk::kIn) {
+        loop.in = &t;
+        const int in = sql::log_estimate(t.values.size());
+        consider(loop, sql::log_estimate_add(kSeek, 16) + in, in);
+      } else if (t.op == Tk::kGt || t.op == Tk::kGe) {
+        loop.lower = &t;
+        const int rows = range_rows(kRowEstimate, true, false);
+        consider(loop, sql::log_estimate_add(kSeek, rows + 16), rows);
+        for (const ColumnTerm& u : terms_) {
+          if (u.column != kRowid || (u.op != Tk::kLt && u.op != Tk::kLe)) continue;
+          loop.upper = &u;
+          const int closed = range_rows(kRowEstimate, true, true);
+          consider(loop, sql::log_estimate_add(kSeek, closed + 16), closed);
+          break;
+        }
+      } else if (t.op == Tk::kLt || t.op == Tk::kLe) {
+        loop.upper = &t;
+        const int rows = range_rows(kRowEstimate, false, true);
+        consider(loop, sql::log_estimate_add(kSeek, rows + 16), rows);
+      }
+    }
+    return best;
+  }
+
+  // The access of a rowid loop other than an equality: see run().
+  Result<Access> rowid_access(const RowidLoop& loop, Access access) {
+    if (loop.in != nullptr) {
+      for (const ExprId id : loop.in->values) {
+        Result<Value> v = evaluator_.evaluate(id, nullptr);
+        if (!v.ok()) return v.status();
+      }
+      return access;
+    }
+    const auto bound = [&evaluator = evaluator_](const ColumnTerm& term) {
+      return [&evaluator, term](Access* a) -> Status {
+        Result<Value> v = evaluator.evaluate(term.values[0], nullptr);
+        if (!v.ok()) return v.status();
+        if (!a->empty) narrow(term.op, std::move(v).value(), a);
+        return Status::Ok();
+      };
+    };
+    if (loop.lower != nullptr) access.rowid_lower = bound(*loop.lower);
+    if (loop.upper != nullptr) access.rowid_upper = bound(*loop.upper);
+    return access;
+  }
+
   // The column of key position k as terms name it: past the key columns
   // the rowid (kRowid, as IndexDefinition::columns holds the alias).
   static int key_column(const IndexDefinition& index, std::size_t k) {
@@ -428,10 +524,7 @@ class Planner {
     if (table_ == nullptr || table_->table == nullptr || table_->not_indexed || table_->indexes.empty()) {
       return std::nullopt;
     }
-    std::vector<ColumnTerm> virtual_terms;
-    terms_.clear();
-    for (const ExprId id : where_terms) column_terms(id, &terms_, &virtual_terms);
-    terms_.insert(terms_.end(), virtual_terms.begin(), virtual_terms.end());
+    build_terms(where_terms);
     // whereShortCut, before any cost: a rowid = or IS takes the rowid; else
     // the first UNIQUE index (newest first) of at most three key columns
     // each with an = (or IS, when every key column is NOT NULL), the first
@@ -668,8 +761,9 @@ class Planner {
   // comparison's affinity (as SQLite applies the index's affinity to the
   // key it seeks), or nullopt when the comparison can be true for no row
   // (= or a range with NULL).
-  Result<std::optional<Value>> probe_value(const ColumnTerm& t, ExprId value) {
-    Result<Value> v = evaluator_.evaluate(value, nullptr);
+  Result<std::optional<Value>> probe_value(const ColumnTerm& t, ExprId value) { return probe(evaluator_, t, value); }
+  static Result<std::optional<Value>> probe(Evaluator& evaluator, const ColumnTerm& t, ExprId value) {
+    Result<Value> v = evaluator.evaluate(value, nullptr);
     if (!v.ok()) return v.status();
     if (v.value().type == Value::Type::kNull && !t.is) return std::optional<Value>();
     const sql::Affinity aff = t.comparison.affinity;
@@ -716,46 +810,65 @@ class Planner {
     // The bound the seek starts from first (the lower one, the upper on a
     // DESC column), then the other; a NULL one ends it before the other is
     // evaluated, as SQLite's OP_IsNull on the start key does.
-    std::optional<Value> lower;
-    std::optional<Value> upper;
+    // The seek starts from the smaller key: the lower bound, the upper on a
+    // DESC column. That bound is evaluated now (a NULL one ends it, as
+    // SQLite's OP_IsNull on the start key); the other, the end, only once
+    // the seek found an entry (end_bound).
     const ColumnTerm* first = desc ? plan.upper : plan.lower;
     const ColumnTerm* second = desc ? plan.lower : plan.upper;
-    for (const ColumnTerm* t : {first, second}) {
-      if (t == nullptr) continue;
-      Result<std::optional<Value>> v = probe_value(*t, t->values[0]);
+    std::optional<Value> low;
+    if (first != nullptr) {
+      Result<std::optional<Value>> v = probe_value(*first, first->values[0]);
       if (!v.ok()) return v.status();
       if (!v.value()) {
         access.empty = true;
         return access;
       }
-      (t == plan.lower ? lower : upper) = std::move(v).value();
+      low = std::move(v).value();
     }
     std::vector<std::string> keys;
     for (const std::vector<Value>& prefix : prefixes) keys.push_back(sqlite_format::encode_index_key(prefix, index.key));
     std::sort(keys.begin(), keys.end());
     keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
-    const auto bounded = [&](const std::vector<Value>& prefix, const Value& v) {
-      std::vector<Value> values = prefix;
-      values.push_back(v);
-      return sqlite_format::encode_index_key(values, index.key);
-    };
-    for (std::size_t k = 0; k < keys.size(); ++k) {
+    std::vector<std::vector<Value>> range_prefixes;
+    for (const std::string& key : keys) {
       // A superset, the WHERE deciding each row: a bound's own value is
       // included (> as >=), and NULLs below a lower-bound-less range.
-      const std::vector<Value> prefix = sqlite_format::decode_index_key(keys[k], index.key).value();
+      std::vector<Value> prefix = sqlite_format::decode_index_key(key, index.key).value();
       KeyRange range;
-      range.start = keys[k];
+      range.start = low ? bounded(prefix, *low, index.key) : key;
       range.start_inclusive = true;
-      range.end = sqlite_format::prefix_end(keys[k]);
-      const std::optional<Value>& low = desc ? upper : lower;   // the smaller key
-      const std::optional<Value>& high = desc ? lower : upper;  // the larger key
-      if (low) range.start = bounded(prefix, *low);
-      if (high) range.end = sqlite_format::prefix_end(bounded(prefix, *high));
-      if (range.end && !(*range.start < *range.end)) continue;  // empty
+      range.end = sqlite_format::prefix_end(key);
       access.index.ranges.push_back(std::move(range));
+      range_prefixes.push_back(std::move(prefix));
+    }
+    if (second != nullptr) {
+      access.index.end_bound = [&evaluator = evaluator_, term = *second, key = index.key,
+                                range_prefixes = std::move(range_prefixes)](std::vector<KeyRange>* ranges) -> Status {
+        Result<std::optional<Value>> v = probe(evaluator, term, term.values[0]);
+        if (!v.ok()) return v.status();
+        std::vector<KeyRange> bounded_ranges;
+        if (v.value()) {  // a NULL end: no row (OP_IsNull)
+          for (std::size_t r = 0; r < ranges->size(); ++r) {
+            KeyRange range = (*ranges)[r];
+            range.end = sqlite_format::prefix_end(bounded(range_prefixes[r], *v.value(), key));
+            if (*range.start < *range.end) bounded_ranges.push_back(std::move(range));
+          }
+        }
+        *ranges = std::move(bounded_ranges);
+        return Status::Ok();
+      };
     }
     if (access.index.ranges.empty()) access.empty = true;
     return access;
+  }
+
+  // The key of `prefix` followed by `v`.
+  static std::string bounded(const std::vector<Value>& prefix, const Value& v,
+                             const std::vector<sqlite_format::KeyColumn>& key) {
+    std::vector<Value> values = prefix;
+    values.push_back(v);
+    return sqlite_format::encode_index_key(values, key);
   }
 
   // `rowid op value` narrows the range.
