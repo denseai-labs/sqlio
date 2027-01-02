@@ -136,7 +136,7 @@ class Planner {
  public:
   Planner(const sql::Statement& st, const sql::BoundStatement& b, const std::vector<sql::ResultItem>* results,
           Evaluator& evaluator, const PlanTable* table)
-      : st_(st), b_(b), where_(st, b, results, table), evaluator_(evaluator), table_(table) {}
+      : st_(st), where_(st, b, results, table), evaluator_(evaluator), table_(table) {}
 
   Result<Access> run(ExprId where, const OrderRequest* order) {
     Access access;
@@ -164,7 +164,7 @@ class Planner {
     // evaluated, as SQLite plans before it codes the loop.
     where_.analyze(terms);
     std::optional<OrderPlanner> orderer;
-    if (order != nullptr) orderer.emplace(where_, *order, st_, b_, evaluator_);
+    if (order != nullptr) orderer.emplace(where_, *order, st_, evaluator_);
     const ChosenLoop chosen = LoopPlanner(where_, *table_).choose(orderer ? &*orderer : nullptr);
     const WhereLoop& loop = chosen.loop;
     // What the reading order gives of the ORDER BY. NULLs read apart
@@ -297,7 +297,7 @@ class Planner {
     access.index.position = plan.position;
     access.index.one_row = plan.one_row;
     const IndexDefinition& index = *table_->indexes[static_cast<std::size_t>(plan.position)];
-    access.index.covering = covers(*table_, index);
+    access.index.covering = plan.covering;
     // Every combination of the equality values (the IN lists' product).
     std::vector<std::vector<Value>> prefixes{{}};
     for (const ColumnTerm* t : plan.eq) {
@@ -364,9 +364,10 @@ class Planner {
       access.index.ranges.push_back(std::move(range));
       range_prefixes.push_back(std::move(prefix));
     }
-    if (second != nullptr) {
+    if (second != nullptr && !keys.empty()) {
       access.index.end = DeferredBound{second->values[0], second->op, second->comparison};
       access.index.end_is_smaller = reverse;
+      access.index.seek = first_seek(plan, index, keys[0], range_prefixes[0], first, start, desc, reverse);
       access.index.prefixes = std::move(range_prefixes);
       access.index.key = index.key;
     }
@@ -374,8 +375,48 @@ class Planner {
     return access;
   }
 
+  // The entries the first range's seek may land on (IndexAccess::seek):
+  // from its start bound, exclusive for > (or < backwards) as SQLite's
+  // OP_SeekGT/LT; with no start bound, past the NULL entries when the scan
+  // begins among them on a column that may hold them (bSeekPastNull); the
+  // other side open.
+  KeyRange first_seek(const WhereLoop& plan, const IndexDefinition& index, const std::string& key,
+                      const std::vector<Value>& prefix, const ColumnTerm* first, const std::optional<Value>& start,
+                      bool desc, bool reverse) const {
+    KeyRange seek;
+    seek.reverse = reverse;
+    if (reverse) {
+      seek.end = sqlite_format::prefix_end(key);
+    } else {
+      seek.start = key;
+    }
+    if (first != nullptr && start) {
+      const std::string bound = bounded_key(prefix, *start, index.key);
+      const bool strict = first->op == Tk::kGt || first->op == Tk::kLt;
+      if (reverse) {
+        seek.end = strict ? bound : sqlite_format::prefix_end(bound).value_or(bound);
+      } else {
+        seek.start = strict ? sqlite_format::prefix_end(bound).value_or(bound) : bound;
+      }
+      return seek;
+    }
+    const int column = WhereTerms::key_column(index, plan.n_eq);
+    const bool nullable = plan.n_eq < index.columns.size() && column >= 0 &&
+                          !table_->table->columns[static_cast<std::size_t>(column)].not_null;
+    // NULL is the smallest value: at the start of an ascending column read
+    // forwards, at the end of a descending one read backwards.
+    if (nullable && reverse == desc) {
+      const std::string nulls = bounded_key(prefix, Value::null(), index.key);
+      if (reverse) {
+        seek.end = nulls;
+      } else {
+        seek.start = sqlite_format::prefix_end(nulls).value_or(nulls);
+      }
+    }
+    return seek;
+  }
+
   const sql::Statement& st_;
-  const sql::BoundStatement& b_;
   WhereTerms where_;
   Evaluator& evaluator_;
   const PlanTable* table_;

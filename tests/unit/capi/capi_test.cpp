@@ -568,6 +568,50 @@ TEST(CApiTest, ABoundLimitWeighsTheSortAsInSqlite) {
   EXPECT_NE(theirs[0], theirs[1]) << "LIMIT 1 and LIMIT 10 choose different paths";
 }
 
+// The sorter's record under SQLITE_LIMIT_LENGTH (M6-5c-2): with a partial
+// order the keys the reading order gives are not in it (a long presorted
+// key fits), with a full sort every key is (too big).
+template <class Api>
+std::vector<std::string> sorter_record_scenario(const std::string& dir, const char* file) {
+  std::vector<std::string> out;
+  typename Api::Db* db = nullptr;
+  const std::string path = dir + "/" + file;
+  Api::open(path.c_str(), &db, kRwc);
+  const auto run = [&](const std::string& sql) {
+    typename Api::Stmt* st = nullptr;
+    const int prepared = Api::prepare(db, sql.c_str(), -1, &st, nullptr);
+    int rc = prepared;
+    std::string rows;
+    if (prepared == SQLIO_OK) {
+      while ((rc = Api::step(st)) == SQLIO_ROW) rows += std::to_string(Api::column_int64(st, 0)) + " ";
+      rc = Api::finalize(st);
+    }
+    out.push_back(sql + " -> " + std::to_string(rc) + " " + rows);
+  };
+  run("CREATE TABLE p(id INTEGER PRIMARY KEY, a, b, c)");
+  run("CREATE INDEX p_acb ON p(a, c, b)");
+  const std::string a(194, 'x');
+  for (int i = 1; i <= 6; ++i) {
+    run("INSERT INTO p VALUES (" + std::to_string(i) + ", '" + a + std::to_string(i / 3) + "', " +
+        std::to_string(10 - i) + ", " + std::to_string(i % 2) + ")");
+  }
+  Api::limit(db, SQLIO_LIMIT_LENGTH, 200);
+  run("SELECT id FROM p ORDER BY a, b LIMIT 2");  // partial: fits
+  run("SELECT id FROM p ORDER BY a, b");
+  run("SELECT id FROM p ORDER BY b, a LIMIT 2");  // full: too big
+  Api::close(db);
+  return out;
+}
+
+TEST(CApiTest, ASorterRecordLeavesOutThePresortedKeysAsInSqlite) {
+  TempDir dir;
+  const std::vector<std::string> theirs = sorter_record_scenario<Theirs>(dir.path().string(), "theirs.db");
+  const std::vector<std::string> ours = sorter_record_scenario<Ours>(dir.path().string(), "ours.db");
+  ASSERT_EQ(theirs.size(), ours.size());
+  for (std::size_t i = 0; i < theirs.size(); ++i) EXPECT_EQ(ours[i], theirs[i]) << "statement " << i;
+  EXPECT_NE(theirs.back().find(" -> 18 "), std::string::npos) << "the full sort is too big";
+}
+
 TEST(CApiTest, LengthLimitHoldsInStatementsAsInSqlite) {
   TempDir dir;
   const std::vector<std::string> theirs = length_scenario<Theirs>(dir.path().string(), "theirs.db");

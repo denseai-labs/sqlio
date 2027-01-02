@@ -285,6 +285,32 @@ TEST(IndexAccessTest, ASelectReadingBackwardsGoesOnAsForwards) {
   }
 }
 
+// A partial sort whose LIMIT stopped its reading at a block's end reads
+// nothing more at COMMIT: an insert into the part it never read does not
+// make the commit conflict.
+TEST(IndexAccessTest, APartialSortThatStoppedReadsNothingAtCommit) {
+  Fixture f;
+  // p_acb covers the SELECT and gives a, not b (SQLite: USE TEMP B-TREE
+  // FOR LAST TERM OF ORDER BY).
+  std::string rows = "CREATE TABLE p(id INTEGER PRIMARY KEY, a, b, c); CREATE INDEX p_acb ON p(a, c, b);";
+  for (int i = 1; i <= 300; ++i) {
+    rows += "INSERT INTO p VALUES (" + std::to_string(i) + ", " + std::to_string((i - 1) / 100 + 1) + ", " +
+            std::to_string(300 - i) + ", " + std::to_string(i % 7) + ");";
+  }
+  ASSERT_EQ(run(f.a, rows), SQLIO_OK);
+  ASSERT_EQ(run(f.a, "BEGIN; INSERT INTO other VALUES (1)"), SQLIO_OK);
+  sqlio_stmt* s = nullptr;
+  ASSERT_EQ(sqlio_prepare_v2(f.a, "SELECT id FROM p ORDER BY a, b LIMIT 5", -1, &s, nullptr), SQLIO_OK);
+  std::vector<long long> got;
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_EQ(sqlio_step(s), SQLIO_ROW);
+    got.push_back(sqlio_column_int64(s, 0));
+  }
+  ASSERT_EQ(run(f.b, "INSERT INTO p VALUES (1000, 3, 7, 0)"), SQLIO_OK);
+  EXPECT_EQ(run(f.a, "COMMIT"), SQLIO_OK) << "the rows past the LIMIT were never read";
+  EXPECT_EQ(rest_of(s, got), ids({100, 99, 98, 97, 96}));
+}
+
 // ROLLBACK TO and then COMMIT with a row of a taken-back insert buffered:
 // the rest read before the commit is the state after the ROLLBACK TO.
 TEST(IndexAccessTest, RollbackToThenCommitReturnsNoTakenBackRow) {

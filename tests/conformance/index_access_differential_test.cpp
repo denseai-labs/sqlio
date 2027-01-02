@@ -216,6 +216,26 @@ TEST(IndexAccessDifferentialTest, TheEndBoundIsEvaluatedAfterTheSeek) {
     const SqlDifferential::Result r = d.run(statement);
     EXPECT_EQ(r.verdict, verdict) << statement << ": " << r.detail;
   }
+  // The seek is SQLite's: > past the bound's own entries (OP_SeekGT), and
+  // with only an end bound past the NULLs (bSeekPastNull), where the scan
+  // begins among them; a DESC column read forwards begins at its largest.
+  same(d, "CREATE TABLE s(id INTEGER PRIMARY KEY, a); CREATE INDEX s_a ON s(a); INSERT INTO s VALUES (1, 5);"
+          "CREATE TABLE sn(id INTEGER PRIMARY KEY, a); CREATE INDEX sn_a ON sn(a); INSERT INTO sn VALUES (1, NULL), (2, NULL);"
+          "CREATE TABLE sd(id INTEGER PRIMARY KEY, a); CREATE INDEX sd_a ON sd(a DESC); INSERT INTO sd VALUES (1, NULL);");
+  const std::pair<std::string, Verdict> seeks[] = {
+      {"SELECT a FROM s WHERE a > 5 AND a < " + fails, Verdict::kSame},
+      {"SELECT a FROM s WHERE a >= 5 AND a < " + fails, Verdict::kBothFailed},
+      {"SELECT a FROM s WHERE a < 5 AND a > " + fails + " ORDER BY a DESC", Verdict::kSame},
+      {"SELECT a FROM s WHERE a <= 5 AND a > " + fails + " ORDER BY a DESC", Verdict::kBothFailed},
+      {"SELECT a FROM sn WHERE a < " + fails, Verdict::kSame},
+      {"SELECT a FROM sn WHERE a < " + fails + " ORDER BY a DESC", Verdict::kBothFailed},
+      {"SELECT a FROM sd WHERE a < " + fails, Verdict::kBothFailed},
+      {"SELECT a FROM sd WHERE a > " + fails, Verdict::kBothFailed},
+  };
+  for (const auto& [statement, verdict] : seeks) {
+    const SqlDifferential::Result r = d.run(statement);
+    EXPECT_EQ(r.verdict, verdict) << statement << ": " << r.detail;
+  }
   // UPDATE and DELETE read the same way.
   same(d, "UPDATE e SET c = 1 WHERE q > 150 AND q < " + fails + "; DELETE FROM e WHERE rowid > 500 AND rowid < " + fails +
           "; UPDATE e SET c = 2 WHERE q > 5 AND q < " + fails);
@@ -400,6 +420,19 @@ TEST(IndexAccessDifferentialTest, AnOrderByReadsInAnIndexsOrder) {
       {"SELECT a, c FROM p WHERE a < 3 ORDER BY a, -c", Verdict::kSame},
   };
   for (const auto& [statement, verdict] : blocks) {
+    const SqlDifferential::Result r = d.run(statement);
+    EXPECT_EQ(r.verdict, verdict) << statement << ": " << r.detail;
+  }
+  // With a partial order SQLite makes each row's sorter record before the
+  // LIMIT test, its result columns computed: the second row of block a = 1,
+  // passed over, still overflows abs(x). A full sort passes it over first.
+  same(d, "CREATE TABLE q(id INTEGER PRIMARY KEY, a, y, x, b, pad); CREATE INDEX q_ayxb ON q(a, y, x, b);"
+          "INSERT INTO q VALUES (1, 1, 1, 1, 1, 0), (2, 1, 2, -9223372036854775808, 5, 0), (3, 2, 1, 1, 1, 0);");
+  const std::pair<std::string, Verdict> records[] = {
+      {"SELECT abs(x) FROM q ORDER BY a, b LIMIT 1", Verdict::kBothFailed},
+      {"SELECT abs(x) FROM q WHERE a = 1 ORDER BY b LIMIT 1", Verdict::kSame},
+  };
+  for (const auto& [statement, verdict] : records) {
     const SqlDifferential::Result r = d.run(statement);
     EXPECT_EQ(r.verdict, verdict) << statement << ": " << r.detail;
   }

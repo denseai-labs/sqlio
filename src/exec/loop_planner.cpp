@@ -1,5 +1,7 @@
 #include "exec/loop_planner.h"
 
+#include "exec/cost_model.h"
+
 #include "sql/value.h"
 
 #include <algorithm>
@@ -12,10 +14,7 @@ namespace {
 
 using sql::Tk;
 
-// SQLite's estimates without ANALYZE: a table of 2^20 rows
-// (nRowLogEst 200), so a seek costs estLog(200) = 43.
-constexpr int kRowEstimate = 200;
-constexpr int kSeek = 43;
+const int kSeek = seek_cost();  // estLog(rSize) = 43
 constexpr std::size_t kMaxInKeys = 65536;  // index keys the IN lists of one path make
 // Loops one table's search may try: SQLITE_QUERY_PLANNER_LIMIT and its
 // increment for the FROM's one table. Past them SQLite ends the search

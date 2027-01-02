@@ -50,22 +50,20 @@ Result<TableBase::Rows> BtreeIndexBase::scan(const KeyRange& range, std::size_t 
   std::vector<Value> probe;  // empty: before every entry
   btree::IndexSeek seek = range.reverse ? btree::IndexSeek::kBefore : btree::IndexSeek::kAtOrAfter;
   const std::optional<std::string>& from = range.reverse ? range.end : range.start;
-  // A backwards scan from its (exclusive) end starts at the last entry
-  // whose key sorts before it, compared as keys (M6-5c-2): the end may be
-  // no entry's key (a prefix's end), which may even decode as another.
-  const bool from_bound = range.reverse && from.has_value();
-  if (from && !range.reverse) {
-    Result<std::vector<Value>> decoded = sqlite_format::decode_index_key(*from, definition_.key);
-    if (!decoded.ok()) return decoded.status();
-    probe = std::move(decoded).value();
-    seek = range.start_inclusive ? btree::IndexSeek::kAtOrAfter : btree::IndexSeek::kAfter;
-  }  // (an empty probe: before every entry forward, after every one in reverse)
-  bool first = true;
+  // The scan's first entry is found comparing keys with its bound (M6-5c-2):
+  // the bound may be no entry's key (a prefix's end), which may not decode,
+  // or even decode as another. Forward, the first entry at or after the
+  // start (after it, exclusive); backwards, the last before the end.
+  const bool from_bound = from.has_value();
+  const auto past = [&](const std::vector<Value>& e) {
+    const std::string key = index_key_of(definition_, e);
+    if (range.reverse) return !(key < *from);
+    return range.start_inclusive ? key >= *from : key > *from;
+  };
+  bool first = true;  // (no bound: an empty probe, before every entry forward, after every one in reverse)
   for (;;) {
     Result<std::optional<std::vector<Value>>> entry =
-        first && from_bound ? btree::last_index_entry_before(
-                                  pager_, definition_.root,
-                                  [&](const std::vector<Value>& e) { return index_key_of(definition_, e) < *from; })
+        first && from_bound ? btree::index_entry_where(pager_, definition_.root, !range.reverse, past)
                             : btree::index_entry_near(pager_, definition_.root, probe, definition_.key, seek);
     first = false;
     if (!entry.ok()) return entry.status();

@@ -484,16 +484,10 @@ class Scanner {
         last_index_key_.reset();
         range_done_ = false;
       }
-      if (!cursor_ && access_.index.end && range_index_ == 0) {
+      if (!cursor_ && access_.index.end && access_.index.seek && range_index_ == 0) {
         // The end bound only once the seek found an entry (M6-5c-2): none
         // at or after the first range's start, no row and no evaluation.
-        KeyRange from = ranges[0];  // from the start, open on the end's side
-        if (access_.index.end_is_smaller) {
-          from.start.reset();
-        } else {
-          from.end.reset();
-        }
-        Result<bool> any = any_in(*index_table_->table, from);
+        Result<bool> any = any_in(*index_table_->table, *access_.index.seek);
         if (!any.ok()) return any.status();
         if (!any.value()) {
           done_ = true;
@@ -654,7 +648,7 @@ class SelectQuery final : public Query {
         request.result_columns = select_.results.size();
         if (select_.limit != sql::kNoExpr) {  // SF_FixedLimit
           const std::optional<std::int64_t> n =
-              sqlite_small_integer(*c_.statement, *c_.bound, select_.limit, &evaluator_);
+              sqlite_small_integer(*c_.statement, select_.limit, &evaluator_);
           if (n && *n > 0) request.limit = sql::log_estimate(static_cast<std::uint64_t>(*n));
         }
       }
@@ -858,8 +852,13 @@ class SelectQuery final : public Query {
       }
       if (sorter_.presorted > 0 && !rows_.empty() && compare_keys(s.keys, rows_.front().keys, sorter_.presorted) != 0) {
         // A new block: the one before is output (OP_Compare, OP_Gosub),
-        // then the reading stops if the counter is down (OP_IfNot).
-        if (sorter_.counter != 0) sorter_.pending = Pending{std::move(s), std::move(computed), row};
+        // then the reading stops if the counter is down (OP_IfNot): the
+        // scanner goes, so nothing is read on at a COMMIT or ROLLBACK.
+        if (sorter_.counter != 0) {
+          sorter_.pending = Pending{std::move(s), std::move(computed), row};
+        } else {
+          scanner_.reset();
+        }
         break;
       }
       const Status kept = keep_row(std::move(s), std::move(computed), row);
@@ -875,29 +874,21 @@ class SelectQuery final : public Query {
   Status keep_row(Sorted s, std::vector<std::optional<Value>> computed, const Row& row) {
     // A max-heap of the block's rows once the counter is down: the last on top.
     const auto heap_order = [this](const Sorted& a, const Sorted& b) { return later(b, a); };
+    // With a partial order SQLite makes the record before the LIMIT test
+    // (makeSorterRecord, the deferred result columns loaded): for every
+    // row, the ones passed over too; otherwise after it.
+    const bool partial = sorter_.presorted > 0;
+    if (partial) {
+      const Status made = make_record(&s, &computed, row);
+      if (!made.ok()) return made;
+    }
     if (sorter_.cap >= 0 && rows_.size() == static_cast<std::size_t>(sorter_.cap) &&
         compare_keys(s.keys, rows_.front().keys) >= 0) {
       return Status::Ok();
     }
-    for (std::size_t r = 0; r < select_.results.size(); ++r) {
-      if (computed[r]) {
-        s.values.push_back(std::move(*computed[r]));
-        continue;
-      }
-      Result<Value> v = evaluator_.result(select_.results[r], scanner_ ? &row : nullptr);
-      if (!v.ok()) return v.status();
-      s.values.push_back(std::move(v).value());
-    }
-    // The sorter's record (pushOntoSorter, OP_MakeRecord): the keys, a
-    // sequence number when there is a LIMIT (no SORTFLAG_UseSorter), and
-    // the result columns no key stands for.
-    if (c_.max_value_size < Buffered::of(s.keys) + Buffered::of(s.values) + 32) {
-      std::vector<Value> record = s.keys;
-      if (select_.limit != sql::kNoExpr) record.push_back(Value::of_integer(static_cast<std::int64_t>(s.sequence)));
-      for (std::size_t r = 0; r < s.values.size(); ++r) {
-        if (!keyed(r)) record.push_back(s.values[r]);
-      }
-      if (record_size(record) > c_.max_value_size) return kValueTooBig;
+    if (!partial) {
+      const Status made = make_record(&s, &computed, row);
+      if (!made.ok()) return made;
     }
     const Status room = buffered_.add(Buffered::of(s.keys) + Buffered::of(s.values));
     if (!room.ok()) return room;
@@ -914,13 +905,40 @@ class SelectQuery final : public Query {
     return Status::Ok();
   }
 
+  // The row's result columns still to compute, then the sorter's record
+  // (pushOntoSorter, OP_MakeRecord) within SQLITE_LIMIT_LENGTH: the keys
+  // after those the reading order gives, a sequence number when there is a
+  // LIMIT (no SORTFLAG_UseSorter), and the result columns no such key
+  // stands for.
+  Status make_record(Sorted* s, std::vector<std::optional<Value>>* computed, const Row& row) {
+    for (std::size_t r = 0; r < select_.results.size(); ++r) {
+      if ((*computed)[r]) {
+        s->values.push_back(std::move(*(*computed)[r]));
+        continue;
+      }
+      Result<Value> v = evaluator_.result(select_.results[r], scanner_ ? &row : nullptr);
+      if (!v.ok()) return v.status();
+      s->values.push_back(std::move(v).value());
+    }
+    if (c_.max_value_size < Buffered::of(s->keys) + Buffered::of(s->values) + 32) {
+      const std::size_t from = sorter_.presorted;
+      std::vector<Value> record(s->keys.begin() + static_cast<std::ptrdiff_t>(from), s->keys.end());
+      if (select_.limit != sql::kNoExpr) record.push_back(Value::of_integer(static_cast<std::int64_t>(s->sequence)));
+      for (std::size_t r = 0; r < s->values.size(); ++r) {
+        if (!keyed(r, from)) record.push_back(s->values[r]);
+      }
+      if (record_size(record) > c_.max_value_size) return kValueTooBig;
+    }
+    return Status::Ok();
+  }
+
   // Whether a key stands for result column `r`, so the sorter's record
   // leaves it out (iOrderByCol): the term names it, or both are the same
   // column of the table (sqlite3ExprCompare; a COLLATE on the term makes
   // them differ). Not WhereTerms::column_node, which looks through COLLATE:
   // this asks whether two expressions are the same, not which column one
   // names.
-  bool keyed(std::size_t r) const {
+  bool keyed(std::size_t r, std::size_t from_term = 0) const {
     const sql::ResultItem& result = select_.results[r];
     const auto column_of = [this](ExprId id) -> std::int32_t {
       if (id == sql::kNoExpr) return -2;
@@ -930,7 +948,8 @@ class SelectQuery final : public Query {
       return b.column;
     };
     const std::int32_t column = result.expr != sql::kNoExpr ? column_of(result.expr) : result.column;
-    for (const sql::OrderItem& item : select_.order_by) {
+    for (std::size_t i = from_term; i < select_.order_by.size(); ++i) {
+      const sql::OrderItem& item = select_.order_by[i];
       if (item.result == static_cast<std::int32_t>(r)) return true;
       if (column >= 0 && item.result < 0 && column_of(item.expr) == column) return true;
     }

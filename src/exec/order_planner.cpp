@@ -1,5 +1,6 @@
 #include "exec/order_planner.h"
 
+#include "exec/cost_model.h"
 #include "exec/loop_planner.h"
 #include "sql/value.h"
 
@@ -17,10 +18,6 @@ using sql::ExprId;
 using sql::ExprKind;
 using sql::Tk;
 
-constexpr int kRowEstimate = 200;  // SQLite's rSize without ANALYZE (loop_planner.cpp)
-
-// estLog: the LogEst of a LogEst, less 33 (0 up to 10).
-int est_log(int n) { return n <= 10 ? 0 : sql::log_estimate(static_cast<std::uint64_t>(n)) - 33; }
 
 // An integer literal's value when it fits in 32 bits (SQLite's EP_IntValue).
 std::optional<std::int64_t> small_literal(const std::string& text) {
@@ -46,8 +43,7 @@ std::optional<std::int64_t> small_literal(const std::string& text) {
 
 }  // namespace
 
-std::optional<std::int64_t> sqlite_small_integer(const sql::Statement& st, const sql::BoundStatement& b, ExprId id,
-                                                 Evaluator* bound_parameters) {
+std::optional<std::int64_t> sqlite_small_integer(const sql::Statement& st, ExprId id, Evaluator* bound_parameters) {
   std::int64_t sign = 1;
   for (;;) {
     const Expr& e = st.exprs[static_cast<std::size_t>(id)];
@@ -68,14 +64,13 @@ std::optional<std::int64_t> sqlite_small_integer(const sql::Statement& st, const
       if (v.value().integer < 0 || v.value().integer > 0x7fffffff) return std::nullopt;
       return v.value().integer;
     }
-    (void)b;
     return std::nullopt;
   }
 }
 
 OrderPlanner::OrderPlanner(const WhereTerms& where, const OrderRequest& request, const sql::Statement& statement,
-                           const sql::BoundStatement& bound, Evaluator& evaluator)
-    : where_(where), request_(request), st_(statement), b_(bound), evaluator_(evaluator) {
+                           Evaluator& evaluator)
+    : where_(where), request_(request), st_(statement), evaluator_(evaluator) {
   for (const sql::OrderItem& item : *request.items) terms_.push_back(term_of(item));
 }
 
@@ -300,7 +295,10 @@ int OrderPlanner::like_pattern_length(ExprId root) const {
     const Expr& e = where_.node(id);
     if (e.kind == ExprKind::kString) {
       int size = 0;
-      for (const char c : e.text) size += c != '%' && c != '_' ? 1 : 0;
+      for (const char c : e.text) {  // as far as a NUL, as SQLite reads its token
+        if (c == '\0') break;
+        size += c != '%' && c != '_' ? 1 : 0;
+      }
       longest = std::max(longest, size);
     }
     for (const ExprId item : e.list) todo.push_back(item);
@@ -322,7 +320,7 @@ int OrderPlanner::adjusted_rows(const WhereLoop& loop) const {
     if (where_.is_equality(id)) {
       // exprCommute puts the column on the left: the value is the other side.
       const ExprId value = where_.is_column_ref(e.left) ? e.right : e.left;
-      const std::optional<std::int64_t> k = sqlite_small_integer(st_, b_, value, &evaluator_);
+      const std::optional<std::int64_t> k = sqlite_small_integer(st_, value, &evaluator_);
       reduce = std::max(reduce, k && *k >= -1 && *k <= 1 ? 10 : 20);
     } else if (e.kind == ExprKind::kLike && where_.bound(id).function == sql::Function::kLike && e.list.size() >= 2) {
       rows -= 2 * like_pattern_length(e.list[0]);

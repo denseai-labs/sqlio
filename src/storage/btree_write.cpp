@@ -759,9 +759,9 @@ Result<std::optional<std::vector<Value>>> index_entry_near(Pager& pager, PageNum
   });
 }
 
-Result<std::optional<std::vector<Value>>> last_index_entry_before(
-    Pager& pager, PageNumber root, const std::function<bool(const std::vector<Value>&)>& before) {
-  return entry_near(pager, root, false, [&](const std::vector<Value>& key) { return !before(key); });
+Result<std::optional<std::vector<Value>>> index_entry_where(
+    Pager& pager, PageNumber root, bool forward, const std::function<bool(const std::vector<Value>&)>& past) {
+  return entry_near(pager, root, forward, past);
 }
 
 Result<std::optional<std::vector<Value>>> first_index_entry_at_or_after(

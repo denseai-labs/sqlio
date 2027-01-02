@@ -50,15 +50,15 @@ struct LoopOrder {
 // The value of `id` as SQLite's sqlite3ExprIsInteger sees it when it plans:
 // an integer literal that fits in 32 bits, under unary + and -; or, with
 // `bound_parameters`, a parameter bound to an INTEGER from 0 to 2^31-1.
-std::optional<std::int64_t> sqlite_small_integer(const sql::Statement& statement, const sql::BoundStatement& bound,
-                                                 sql::ExprId id, Evaluator* bound_parameters);
+std::optional<std::int64_t> sqlite_small_integer(const sql::Statement& statement, sql::ExprId id,
+                                                 Evaluator* bound_parameters);
 
 class OrderPlanner {
  public:
   // `where` analyzed for the statement's table; `evaluator` reads bound
   // parameters for whereLoopOutputAdjust's heuristic. Both must outlive it.
   OrderPlanner(const WhereTerms& where, const OrderRequest& request, const sql::Statement& statement,
-               const sql::BoundStatement& bound, Evaluator& evaluator);
+               Evaluator& evaluator);
 
   std::size_t size() const noexcept { return terms_.size(); }
 
@@ -102,7 +102,6 @@ class OrderPlanner {
   const WhereTerms& where_;
   const OrderRequest& request_;
   const sql::Statement& st_;
-  const sql::BoundStatement& b_;
   Evaluator& evaluator_;
   std::vector<Term> terms_;
 };

@@ -52,6 +52,11 @@ struct IndexAccess {
   // `key` the index's key columns, to build each end.
   std::optional<DeferredBound> end;
   bool end_is_smaller = false;  // reading backwards: the end is each range's smaller key
+  // With `end`: the entries the first range's seek may land on, the end's
+  // side open (SQLite's OP_SeekGT/GE, or LT/LE backwards, past the NULLs
+  // when only the end bounds a column that may hold them, bSeekPastNull);
+  // the end is evaluated only if one exists.
+  std::optional<KeyRange> seek;
   std::vector<std::vector<Value>> prefixes;
   std::vector<sqlite_format::KeyColumn> key;
 };

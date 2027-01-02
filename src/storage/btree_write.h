@@ -82,12 +82,13 @@ Result<std::optional<std::vector<sqlite_format::Value>>> index_entry_near(
     Pager& pager, PageNumber root, const std::vector<sqlite_format::Value>& probe,
     const std::vector<sqlite_format::KeyColumn>& columns, IndexSeek seek);
 
-// The last entry `before` holds for, or nullopt; `before` must hold for a
-// leading run of the entries in key order and for none after it (M6-5c-2:
-// a backwards scan from a bound that is no entry's key, such as a
-// prefix's end).
-Result<std::optional<std::vector<sqlite_format::Value>>> last_index_entry_before(
-    Pager& pager, PageNumber root, const std::function<bool(const std::vector<sqlite_format::Value>&)>& before);
+// The entry nearest a point given as a predicate (M6-5c-2: a scan from a
+// bound that may be no entry's key, such as a prefix's end): `past` holds
+// for no entry before one it holds for; forward, the first entry it holds
+// for, else the last it does not. nullopt if there is none.
+Result<std::optional<std::vector<sqlite_format::Value>>> index_entry_where(
+    Pager& pager, PageNumber root, bool forward,
+    const std::function<bool(const std::vector<sqlite_format::Value>&)>& past);
 
 // The first entry >= `probe` (which may be a prefix), or nullopt.
 Result<std::optional<std::vector<sqlite_format::Value>>> first_index_entry_at_or_after(
