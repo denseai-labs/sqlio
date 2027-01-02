@@ -89,9 +89,24 @@ bool WhereTerms::calls_nondeterministic(ExprId root) const {
   return false;
 }
 
+ExprId WhereTerms::column_node(ExprId id, bool through_aliases) const {
+  for (;;) {
+    if (id == sql::kNoExpr) return sql::kNoExpr;
+    const sql::BoundExpr& b = bound(id);
+    if (b.ref == sql::Ref::kAlias && through_aliases && results_ != nullptr) {
+      id = (*results_)[static_cast<std::size_t>(b.result)].expr;
+      continue;
+    }
+    if (b.ref == sql::Ref::kColumn || b.ref == sql::Ref::kRowid) return id;
+    if (node(id).kind != ExprKind::kCollate) return sql::kNoExpr;
+    id = node(id).left;
+  }
+}
+
 int WhereTerms::column_of(ExprId id) const {
-  while (node(id).kind == ExprKind::kCollate) id = node(id).left;
-  const sql::BoundExpr& b = bound(id);
+  const ExprId c = column_node(id, false);
+  if (c == sql::kNoExpr) return kNoColumn;
+  const sql::BoundExpr& b = bound(c);
   return b.ref == sql::Ref::kColumn && b.column >= 0 ? b.column : kNoColumn;
 }
 

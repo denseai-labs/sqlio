@@ -33,6 +33,21 @@ Use `--only reverse` to measure `SELECT id FROM t ORDER BY id DESC LIMIT 10` on 
 
 ## Results
 
+### Indexed workloads (M6-5c-2, 2027-01-02)
+
+Six workloads through indexes (`--only index`): `b = ?` through `t_b` (one row), `a = ?` through `t_a` (a thousandth of the rows), `ORDER BY b LIMIT 10` and `ORDER BY b DESC LIMIT 10` read in `t_b`'s order, a batched INSERT with three indexes kept in step (`t_a`, `t_b`, `t_ab`), and UPDATEs of the indexed column `a`; each workload makes its indexes before its clock starts. Windows only, sqlio at `aedef9b` from `msvc-bench` (Release, no test points), scale 1 (100,000 rows), 5 repetitions, the settings above (WAL, `synchronous=FULL`, 8 MiB caches on both). One machine; the WSL run is left to M6-5g. JSON: [Windows](m6-5c-2-windows-msvc.json).
+
+| Workload | sqlio | SQLite | sqlio / SQLite |
+|---|---|---|---|
+| indexed point reads (b = ?) | 16,532 reads/s | 360,943 reads/s | 0.05 |
+| indexed equality (a = ?, a thousandth of the rows) | 18,059 rows/s | 3,381,486 rows/s | 0.01 |
+| index order, ORDER BY b LIMIT 10 | 127 queries/s | 352,734 queries/s | 0.00 |
+| index order, ORDER BY b DESC LIMIT 10 | 156 queries/s | 368,664 queries/s | 0.00 |
+| insert with three indexes, one transaction | 8,601 rows/s | 367,730 rows/s | 0.02 |
+| updates of an indexed column (100 per transaction) | 1,355 updates/s | 7,086 updates/s | 0.19 |
+
+For comparison, in single runs of the same build: rowid point reads 0.84x, `ORDER BY b LIMIT 10` without an index 25 against 280 queries/s (the index path is five times the sort, far behind SQLite's). The index paths answer what 0.0.2 read through the whole table, but their cost per query (about 60 µs more than a rowid read) is roadmap M6-5g, before 0.0.3 (owner, 2027-01-02).
+
 ### Gate M4.5 (2026-12-23)
 
 After M4.5-5 to M4.5-15 (and M4.5-6b), the same machine and workloads, sqlio at `108fc02`, from the presets without test points (`msvc-bench`, `linux-clang-bench`): scale 1 (100,000 rows), 5 repetitions. Windows ran on mains with the Balanced power plan (the owner was asked for High performance; the plan was not changed); in WSL the disk was slow in this session (SQLite's single-row commits at 178 a second, against 568 at the baseline), so the workloads with a sync per commit are slower on both engines and only their ratios compare. JSON: [Windows](gate-windows-msvc.json), [WSL](gate-linux-clang.json). sqlio's rate over SQLite's:

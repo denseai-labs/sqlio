@@ -67,6 +67,10 @@ bool cheaper_proper_subset(const WhereLoop& x, const WhereLoop& y) {
 // against the plan limit.)
 class LoopList {
  public:
+  // `order`: with an ORDER BY, each loop's rows are lowered for the terms
+  // it does not use before it is inserted (whereLoopOutputAdjust, before
+  // whereLoopInsert); it must outlive the list.
+  explicit LoopList(const OrderPlanner* order) : order_(order) {}
   // Whether the plan limit is reached: no more loops are tried.
   bool done() const noexcept { return done_; }
   const std::vector<WhereLoop>& loops() const noexcept { return loops_; }
@@ -77,6 +81,7 @@ class LoopList {
       return;
     }
     --limit_;
+    if (order_ != nullptr) t.rows = order_->adjusted_rows(t);
     if (!t.rowid()) {  // whereLoopAdjustCost: indexed loops only
       for (const WhereLoop& p : loops_) {
         if (p.rowid()) continue;
@@ -114,6 +119,7 @@ class LoopList {
   }
 
  private:
+  const OrderPlanner* order_;
   std::vector<WhereLoop> loops_;
   int limit_ = kPlanLimit;
   bool done_ = false;
@@ -123,9 +129,9 @@ class LoopList {
 class IndexLoops {
  public:
   IndexLoops(const WhereTerms& where, const IndexDefinition& index, int position, bool covering, int ratio,
-             bool not_null_key, const OrderPlanner* order, int sort_index, LoopList* list)
+             bool not_null_key, int sort_index, LoopList* list)
       : where_(where), index_(index), position_(position), covering_(covering), ratio_(ratio),
-        not_null_key_(not_null_key), order_(order), sort_index_(sort_index), list_(list) {}
+        not_null_key_(not_null_key), sort_index_(sort_index), list_(list) {}
 
   // Each equality prefix and the ranges after it, from key position
   // eq.size(); `in_keys`: the keys the prefix's IN lists make; `lower`: a
@@ -194,7 +200,6 @@ class IndexLoops {
     loop.cost = cost + in_values;
     loop.rows = rows + in_values;
     loop.sort_index = sort_index_;
-    if (order_ != nullptr) loop.rows = order_->adjusted_rows(loop);
     list_->insert(std::move(loop));
   }
 
@@ -204,7 +209,6 @@ class IndexLoops {
   bool covering_;
   int ratio_;
   bool not_null_key_;
-  const OrderPlanner* order_;
   int sort_index_;
   LoopList* list_;
 };
@@ -214,7 +218,6 @@ void add_rowid_loops(const WhereTerms& where, const OrderPlanner* order, LoopLis
   const int sort_index = order != nullptr && order->might_help(nullptr) ? 1 : 0;
   const auto insert = [&](WhereLoop loop) {
     loop.sort_index = sort_index;
-    if (order != nullptr) loop.rows = order->adjusted_rows(loop);
     list->insert(std::move(loop));
   };
   WhereLoop full;
@@ -398,7 +401,7 @@ ChosenLoop LoopPlanner::choose(const OrderPlanner* order) const {
     if (order != nullptr) chosen.order.satisfied = static_cast<int>(order->size());  // one row: nOBSat = all
     return chosen;
   }
-  LoopList list;
+  LoopList list(order);
   add_rowid_loops(where_, order, &list);
   if (!table_.not_indexed) {
     for (std::size_t q = table_.indexes.size(); q-- > 0 && !list.done();) {
@@ -417,10 +420,9 @@ ChosenLoop LoopPlanner::choose(const OrderPlanner* order) const {
         if (!covering) full.cost = sql::log_estimate_add(full.cost, lookup_cost(index));
         full.rows = kRowEstimate;
         full.sort_index = sort_index;
-        if (order != nullptr) full.rows = order->adjusted_rows(full);
         list.insert(std::move(full));
       }
-      IndexLoops(where_, index, static_cast<int>(q), covering, ratio, not_null_key(index), order, sort_index, &list)
+      IndexLoops(where_, index, static_cast<int>(q), covering, ratio, not_null_key(index), sort_index, &list)
           .level({}, 1, nullptr);
     }
   }

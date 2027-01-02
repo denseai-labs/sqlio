@@ -77,6 +77,11 @@ class WhereTerms {
   bool calls_nondeterministic(sql::ExprId id) const;
   // A value a term may seek with: constant and deterministic.
   bool usable_value(sql::ExprId id) const { return is_constant(id) && !calls_nondeterministic(id); }
+  // The node of the column or rowid `id` is, under COLLATE
+  // (sqlite3ExprSkipCollate) and, with `through_aliases`, a result alias
+  // (as an ORDER BY term names a result column), or kNoExpr. The one place
+  // that answers which column an expression names.
+  sql::ExprId column_node(sql::ExprId id, bool through_aliases) const;
   // The table column `id` names (under COLLATE), or kNoColumn.
   int column_of(sql::ExprId id) const;
   // `x ISNULL` or `x NOTNULL` of a NOT NULL column x (the INTEGER PRIMARY

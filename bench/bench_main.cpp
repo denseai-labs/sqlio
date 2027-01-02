@@ -516,6 +516,148 @@ Run run_sorts(const std::string& path, const Sizes& s) {
   return run;
 }
 
+// --- Through indexes (M6-5c-2) ----------------------------------------------------------
+
+// The indexes an indexed workload reads through or keeps in step, made
+// before its clock starts (each a full read of the table, as in SQLite).
+template <class Api>
+void make_indexes(Connection<Api>& c, bool three) {
+  c.must("CREATE INDEX IF NOT EXISTS t_a ON t(a)");
+  c.must("CREATE INDEX IF NOT EXISTS t_b ON t(b)");
+  if (three) c.must("CREATE INDEX IF NOT EXISTS t_ab ON t(a, b)");
+}
+
+// b = ? through t_b: one row each.
+template <class Api>
+Run run_indexed_point_reads(const std::string& path, const Sizes& s) {
+  Connection<Api> c(path);
+  make_indexes(c, false);
+  const std::string sql = "SELECT id, a FROM t WHERE b = ?1";
+  c.statement(sql);
+  std::mt19937_64 rng(11);
+  Hash hash;
+  std::int64_t found = 0;
+  Run run;
+  Timer timer;
+  timer.start();
+  for (int i = 0; i < s.point_reads; ++i) {
+    auto* st = c.statement(sql);
+    Api::bind_text(st, 1, payload(static_cast<std::int64_t>(rng() % static_cast<std::uint64_t>(s.rows)) + 1));
+    while (Api::step(st) == kRow) {
+      hash.add(Api::column_int64(st, 0));
+      hash.add(Api::column_int64(st, 1));
+      ++found;
+    }
+  }
+  run.seconds = timer.stop();
+  if (found != s.point_reads) die(std::string(Api::kName) + ": indexed point reads found " + std::to_string(found));
+  run.operations = s.point_reads;
+  run.checksum = hash.h;
+  return run;
+}
+
+// a = ? through t_a: the rows of one value of a (a thousandth of them).
+template <class Api>
+Run run_indexed_equality(const std::string& path, const Sizes& s) {
+  Connection<Api> c(path);
+  make_indexes(c, false);
+  const std::string sql = "SELECT id, b FROM t WHERE a = ?1";
+  c.statement(sql);
+  std::mt19937_64 rng(12);
+  Hash hash;
+  std::int64_t rows = 0;
+  Run run;
+  Timer timer;
+  timer.start();
+  for (int i = 0; i < s.range_reads; ++i) {
+    auto* st = c.statement(sql);
+    Api::bind_int64(st, 1, static_cast<std::int64_t>(rng() % 1000));
+    while (Api::step(st) == kRow) {
+      hash.add(Api::column_int64(st, 0));
+      hash.add(Api::column_text(st, 1));
+      ++rows;
+    }
+  }
+  run.seconds = timer.stop();
+  run.operations = rows;
+  run.checksum = hash.h;
+  return run;
+}
+
+// ORDER BY b [DESC] LIMIT 10 read in t_b's order: no sort, ten entries.
+template <class Api>
+Run run_indexed_order(const std::string& path, const Sizes& s, bool descending) {
+  Connection<Api> c(path);
+  make_indexes(c, false);
+  const std::string sql = std::string("SELECT id, b FROM t ORDER BY b") + (descending ? " DESC" : "") + " LIMIT 10";
+  c.statement(sql);
+  Hash hash;
+  std::int64_t rows = 0;
+  Run run;
+  Timer timer;
+  timer.start();
+  for (int i = 0; i < s.sorts; ++i) {
+    auto* st = c.statement(sql);
+    while (Api::step(st) == kRow) {
+      hash.add(Api::column_int64(st, 0));
+      hash.add(Api::column_text(st, 1));
+      ++rows;
+    }
+  }
+  run.seconds = timer.stop();
+  if (rows != static_cast<std::int64_t>(s.sorts) * 10) die(std::string(Api::kName) + ": indexed order rows " + std::to_string(rows));
+  run.operations = s.sorts;
+  run.checksum = hash.h;
+  return run;
+}
+
+// The batched INSERT with three indexes kept in step.
+template <class Api>
+Run run_indexed_insert_batch(const std::string& path, const Sizes& s) {
+  Connection<Api> c(path);
+  make_indexes(c, true);
+  c.statement("INSERT INTO t VALUES (?1, ?2, ?3)");
+  Run run;
+  Timer timer;
+  timer.start();
+  c.must("BEGIN");
+  for (int i = 1; i <= s.batch; ++i) insert_row(c, i);
+  c.must("COMMIT");
+  run.seconds = timer.stop();
+  run.operations = s.batch;
+  return run;
+}
+
+// UPDATEs of an indexed column (its entries in t_a and t_ab move), 100 per
+// transaction.
+template <class Api>
+Run run_indexed_updates(const std::string& path, const Sizes& s) {
+  Connection<Api> c(path);
+  make_indexes(c, true);
+  const std::string sql = "UPDATE t SET a = ?2 WHERE id = ?1";
+  c.statement(sql);
+  std::mt19937_64 rng(13);
+  Run run;
+  Timer timer;
+  timer.start();
+  std::int64_t updated = 0;
+  for (int done = 0; done < s.updates; done += kPerTxn) {
+    c.must("BEGIN");
+    for (int k = 0; k < kPerTxn; ++k) {
+      auto* st = c.statement(sql);
+      const std::int64_t id = static_cast<std::int64_t>(rng() % static_cast<std::uint64_t>(s.rows)) + 1;
+      Api::bind_int64(st, 1, id);
+      Api::bind_int64(st, 2, static_cast<std::int64_t>(rng() % 1000));
+      if (Api::step(st) != kDone || Api::changes(c.db()) != 1) die(std::string(Api::kName) + ": indexed update: " + c.error());
+      ++updated;
+    }
+    c.must("COMMIT");
+  }
+  run.seconds = timer.stop();
+  run.operations = updated;
+  return run;
+}
+
 // Threads that open their connections, then start together and are timed
 // from the start to the last one's end; they close after the clock stopped.
 class Start {
@@ -701,6 +843,20 @@ std::vector<Workload> workloads(const Sizes& s) {
   add("updates (100 per transaction)", "updates", s.rows, true, run_updates<Theirs>, run_updates<Ours>);
   add("deletes (100 per transaction)", "deletes", s.rows, true, run_deletes<Theirs>, run_deletes<Ours>);
   add("sort, ORDER BY b LIMIT 10", "queries", s.rows, false, run_sorts<Theirs>, run_sorts<Ours>);
+  add("indexed point reads (b = ?)", "reads", s.rows, false, run_indexed_point_reads<Theirs>,
+      run_indexed_point_reads<Ours>);
+  add("indexed equality (a = ?, a thousandth of the rows)", "rows", s.rows, false, run_indexed_equality<Theirs>,
+      run_indexed_equality<Ours>);
+  add("index order, ORDER BY b LIMIT 10", "queries", s.rows, false,
+      [](const std::string& p, const Sizes& z) { return run_indexed_order<Theirs>(p, z, false); },
+      [](const std::string& p, const Sizes& z) { return run_indexed_order<Ours>(p, z, false); });
+  add("index order, ORDER BY b DESC LIMIT 10", "queries", s.rows, false,
+      [](const std::string& p, const Sizes& z) { return run_indexed_order<Theirs>(p, z, true); },
+      [](const std::string& p, const Sizes& z) { return run_indexed_order<Ours>(p, z, true); });
+  add("insert with three indexes, one transaction", "rows", 0, true, run_indexed_insert_batch<Theirs>,
+      run_indexed_insert_batch<Ours>);
+  add("updates of an indexed column (100 per transaction)", "updates", s.rows, true, run_indexed_updates<Theirs>,
+      run_indexed_updates<Ours>);
   for (const int threads : {1, 2, 4, 8}) {
     add("writers, disjoint rows, " + std::to_string(threads) + (threads == 1 ? " thread" : " threads"), "transactions", s.rows, true,
         [threads](const std::string& p, const Sizes& z) { return run_writers<Theirs>(p, z, threads, false); },

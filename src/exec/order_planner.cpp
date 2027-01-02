@@ -102,24 +102,13 @@ OrderPlanner::Term OrderPlanner::term_of(const sql::OrderItem& item) const {
   t.uses_table = refers_to_table(id);
   t.constant = !t.uses_table && where_.is_constant(id);
   // The column under aliases and COLLATE (sqlite3ExprSkipCollateAndLikely).
-  for (;;) {
-    const sql::BoundExpr& b = where_.bound(id);
-    if (b.ref == sql::Ref::kAlias) {
-      id = (*where_.results())[static_cast<std::size_t>(b.result)].expr;
-      continue;
-    }
-    if (b.ref == sql::Ref::kRowid || (b.ref == sql::Ref::kColumn && b.column == table.rowid_alias)) {
-      t.is_column = t.rowid = true;
-      return t;
-    }
-    if (b.ref == sql::Ref::kColumn) {
-      t.is_column = true;
-      t.column = b.column;
-      return t;
-    }
-    if (where_.node(id).kind != ExprKind::kCollate) return t;
-    id = where_.node(id).left;
-  }
+  const ExprId column = where_.column_node(id, true);
+  if (column == sql::kNoExpr) return t;
+  const sql::BoundExpr& b = where_.bound(column);
+  t.is_column = true;
+  t.rowid = b.ref == sql::Ref::kRowid || b.column == table.rowid_alias;
+  t.column = b.column;
+  return t;
 }
 
 bool OrderPlanner::refers_to_table(ExprId root) const {
@@ -154,20 +143,7 @@ bool OrderPlanner::might_help(const IndexDefinition* index) const {
 
 bool OrderPlanner::held_by_where(const Term& t, const WhereLoop& loop, bool in_as_equality) const {
   const sql::BindTable& table = *where_.table()->table;
-  // The column an expression is, through aliases and COLLATE: its node,
-  // or kNoExpr.
-  const auto column_node = [&](ExprId id) -> ExprId {
-    for (;;) {
-      const sql::BoundExpr& b = where_.bound(id);
-      if (b.ref == sql::Ref::kAlias) {
-        id = (*where_.results())[static_cast<std::size_t>(b.result)].expr;
-        continue;
-      }
-      if (b.ref == sql::Ref::kColumn || b.ref == sql::Ref::kRowid) return id;
-      if (where_.node(id).kind != ExprKind::kCollate) return sql::kNoExpr;
-      id = where_.node(id).left;
-    }
-  };
+  const auto column_node = [&](ExprId id) { return where_.column_node(id, true); };
   const auto is_term_column = [&](ExprId node) {
     if (node == sql::kNoExpr) return false;
     const sql::BoundExpr& b = where_.bound(node);

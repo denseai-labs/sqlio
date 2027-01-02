@@ -917,7 +917,9 @@ class SelectQuery final : public Query {
   // Whether a key stands for result column `r`, so the sorter's record
   // leaves it out (iOrderByCol): the term names it, or both are the same
   // column of the table (sqlite3ExprCompare; a COLLATE on the term makes
-  // them differ).
+  // them differ). Not WhereTerms::column_node, which looks through COLLATE:
+  // this asks whether two expressions are the same, not which column one
+  // names.
   bool keyed(std::size_t r) const {
     const sql::ResultItem& result = select_.results[r];
     const auto column_of = [this](ExprId id) -> std::int32_t {
