@@ -38,6 +38,7 @@ add_library(sqlio
   exec/evaluator.cpp
   exec/executor.cpp
   exec/loop_planner.cpp
+  exec/order_planner.cpp
   exec/planner.cpp
   exec/where_terms.cpp
   scheduler/thread_pool.cpp

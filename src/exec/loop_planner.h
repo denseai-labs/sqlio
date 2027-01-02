@@ -6,6 +6,7 @@
 // whereLoopAddBtreeIndex add, as whereLoopInsert keeps them, with SQLite's
 // cost model. Shapes and costs only: no value is evaluated here.
 
+#include "exec/order_planner.h"
 #include "exec/planner.h"
 #include "exec/where_terms.h"
 #include "storage/schema.h"
@@ -31,6 +32,10 @@ struct WhereLoop {
   bool covering = false;   // WHERE_IDX_ONLY
   int cost = 0;            // rRun (LogEst)
   int rows = 0;            // nOut (LogEst)
+  // iSortIdx: with an ORDER BY, the loops of the rowid and of each index
+  // that might give its order are compared only among themselves
+  // (whereLoopFindLesser); 0 for the others.
+  int sort_index = 0;
 
   bool rowid() const noexcept { return position < 0; }
   // The terms it uses (SQLite's aLTerm), for whereLoopAdjustCost.
@@ -40,6 +45,15 @@ struct WhereLoop {
 // Whether `index` holds every column the statement reads (the rowid and
 // its alias aside): no read of the table needed (WHERE_IDX_ONLY).
 bool covers(const PlanTable& table, const IndexDefinition& index);
+
+// The loop chosen, and what it gives of an ORDER BY.
+struct ChosenLoop {
+  WhereLoop loop;
+  LoopOrder order;  // satisfied: all of the ORDER BY for whereShortCut's loop
+  // SQLite's bOrderedInnerLoop: no order from the loop, but one within each
+  // of its IN lists' values (order.reverse is that order's direction).
+  bool ordered_inner_loop = false;
+};
 
 class LoopPlanner {
  public:
@@ -65,15 +79,32 @@ class LoopPlanner {
   // dropped if one kept is no costlier in both cost and rows, or it
   // replaces every one it is no costlier than (whereLoopFindLesser); at
   // most 21000 are tried (SQLite's plan limit). The cheapest kept wins, of
-  // equal cost the fewer rows, then the first. When the rowid order gives
-  // the ORDER BY (PlanTable::rowid_order_sorts), an index only with an
-  // equality.
-  WhereLoop choose() const;
+  // equal cost the fewer rows, then the first.
+  //
+  // With an ORDER BY (`order`), as SQLite 3.55.0 weighs it (M6-5c-2): the
+  // loops of the rowid and of each index that might give the order
+  // (indexMightHelpWithOrderBy) are kept apart from the others (iSortIdx);
+  // such an index's full scan is a loop even when it does not cover
+  // (costed with a table read per row, less for the WHERE terms it
+  // covers); every loop's rows are lowered for the terms it does not use
+  // (whereLoopOutputAdjust). Then two passes (wherePathSolver): the
+  // cheapest loop without the order, whose rows estimate the sort; if it
+  // uses an equality or IN, the loops with no term are set aside
+  // (whereInterstageHeuristic); then the cheapest with the sort each would
+  // need (whereSortingCost, LogEstAdd with the loop's cost, plus 3), one
+  // needing none a little cheaper (2 less of its unsorted cost). Ties of
+  // cost, rows and unsorted cost go to the narrower index
+  // (whereLoopIsNoBetter).
+  ChosenLoop choose(const OrderPlanner* order = nullptr) const;
 
  private:
   bool shortcut(WhereLoop* loop) const;
   int width_ratio(const IndexDefinition& index) const;
+  int index_width(const IndexDefinition& index) const;
   bool not_null_key(const IndexDefinition& index) const;
+  bool covered(sql::ExprId id, const IndexDefinition& index) const;
+  int lookup_cost(const IndexDefinition& index) const;
+  bool no_better(const WhereLoop& candidate, const WhereLoop& baseline) const;
 
   const WhereTerms& where_;
   const PlanTable& table_;

@@ -3,6 +3,7 @@
 #include "catalog/catalog.h"
 #include "core/test_points.h"
 #include "schema/table_schema.h"
+#include "exec/order_planner.h"
 #include "exec/planner.h"
 #include "format/compare.h"
 #include "format/database_header.h"
@@ -171,8 +172,9 @@ class Scanner {
   // `wanted`: the columns decoded (all if null); it must outlive the scanner.
   // `evaluator`: evaluates the access's deferred bounds (M6-5c-2); it must
   // outlive the scanner.
+  // `limit`: the rows a backwards rowid scan may stop after (smaller batches).
   Scanner(const Context& c, const TableRows& t, const Access& access, const std::vector<bool>* wanted,
-          Evaluator* evaluator, ScanOrder order = ScanOrder::kAscending, std::int64_t limit = -1)
+          Evaluator* evaluator, std::int64_t limit = -1)
       : c_(c), t_(t), access_(access), wanted_(wanted), evaluator_(evaluator) {
     if (access.uses_index()) {
       index_table_ = &t.indexes[static_cast<std::size_t>(access.index.position)];
@@ -180,7 +182,7 @@ class Scanner {
       if (!access.index.ranges.empty()) range_ = access.index.ranges[0];
       return;  // in index order: an ORDER BY is sorted (scan_order), a LIMIT keeps normal batches
     }
-    reverse_ = order == ScanOrder::kDescending;
+    reverse_ = access.reverse;
     bounds_pending_ = access.rowid_lower.has_value() || access.rowid_upper.has_value();
     set_rowid_range();
     if (reverse_ && limit > 0 && limit < static_cast<std::int64_t>(kBatch)) {
@@ -485,8 +487,12 @@ class Scanner {
       if (!cursor_ && access_.index.end && range_index_ == 0) {
         // The end bound only once the seek found an entry (M6-5c-2): none
         // at or after the first range's start, no row and no evaluation.
-        KeyRange from = ranges[0];
-        from.end.reset();
+        KeyRange from = ranges[0];  // from the start, open on the end's side
+        if (access_.index.end_is_smaller) {
+          from.start.reset();
+        } else {
+          from.end.reset();
+        }
         Result<bool> any = any_in(*index_table_->table, from);
         if (!any.ok()) return any.status();
         if (!any.value()) {
@@ -630,7 +636,7 @@ class SelectQuery final : public Query {
       if (!n) return kMismatch;
       offset_ = *n;  // negative: as 0
     }
-    ScanOrder order = ScanOrder::kNone;
+    std::size_t satisfied = 0;  // the ORDER BY terms the reading order gives
     if (select_.table) {
       for (const sql::BoundExpr& b : c_.bound->exprs) {
         if (select_.table->schema_table && b.ref == sql::Ref::kRowid) return kSchemaRowid;
@@ -638,29 +644,34 @@ class SelectQuery final : public Query {
       Result<TableRows> t = open_rows(c_, *select_.table);
       if (!t.ok()) return t.status();
       table_ = t.value();
-      PlanTable plan = plan_table(c_, table_, select_.not_indexed, false);
-      if (!select_.order_by.empty() && !select_.table->schema_table) {
-        plan.rowid_order_sorts = scan_order(*c_.statement, *c_.bound, *select_.table, select_.results, select_.where,
-                                            select_.order_by, Access()) != ScanOrder::kNone;
+      const PlanTable plan = plan_table(c_, table_, select_.not_indexed, false);
+      // The ORDER BY weighs the loop (M6-5c-2); sqlite_schema's entries are
+      // not read in rowid order: always sorted.
+      OrderRequest request;
+      const bool ordered = !select_.order_by.empty() && !select_.table->schema_table;
+      if (ordered) {
+        request.items = &select_.order_by;
+        request.result_columns = select_.results.size();
+        if (select_.limit != sql::kNoExpr) {  // SF_FixedLimit
+          const std::optional<std::int64_t> n =
+              sqlite_small_integer(*c_.statement, *c_.bound, select_.limit, &evaluator_);
+          if (n && *n > 0) request.limit = sql::log_estimate(static_cast<std::uint64_t>(*n));
+        }
       }
-      const Result<Access> access =
-          plan_access(*c_.statement, *c_.bound, &select_.results, select_.where, evaluator_, &plan);
+      const Result<Access> access = plan_access(*c_.statement, *c_.bound, &select_.results, select_.where,
+                                                evaluator_, &plan, ordered ? &request : nullptr);
       if (!access.ok()) return access.status();
       wanted_ = used_columns(*c_.bound, select_.table->columns.size());
-      // sqlite_schema's entries are not read in rowid order: always sorted.
-      if (!select_.order_by.empty() && !select_.table->schema_table) {
-        order = scan_order(*c_.statement, *c_.bound, *select_.table, select_.results, select_.where,
-                           select_.order_by, access.value());
-      }
+      satisfied = access.value().order_satisfied;
       // A filter or OFFSET may need many visits even for LIMIT 1. Keep
       // normal batches then, so skipped rows do not each cause a re-seek.
       const auto take = select_.where == sql::kNoExpr && offset_ <= 0 ? limit_ : -1;
-      scanner_ = std::make_unique<Scanner>(c_, table_, access.value(), &wanted_, &evaluator_, order, take);
+      scanner_ = std::make_unique<Scanner>(c_, table_, access.value(), &wanted_, &evaluator_, take);
     } else {
-      order = ScanOrder::kAscending;  // no FROM: one row, its ORDER BY never evaluated (nOBSat)
+      satisfied = select_.order_by.size();  // no FROM: one row, its ORDER BY never evaluated (nOBSat)
     }
-    if (select_.order_by.empty() || order != ScanOrder::kNone) return Status::Ok();
-    return sort();
+    if (satisfied >= select_.order_by.size()) return Status::Ok();
+    return sort(satisfied);
   }
 
   // Nothing to read when no row is left to return (a LIMIT used up).
@@ -670,7 +681,13 @@ class SelectQuery final : public Query {
   Result<bool> next(std::vector<Value>* out) override {
     if (sorted_) {
       for (;;) {
-        if (limit_ == 0 || index_ >= rows_.size()) return false;
+        if (limit_ == 0) return false;
+        if (index_ >= rows_.size()) {  // a partial sort's next block (M6-5c-2)
+          if (!sorter_.pending) return false;
+          const Status filled = fill();
+          if (!filled.ok()) return filled;
+          continue;
+        }
         Sorted& s = rows_[index_++];
         if (offset_ > 0) {
           --offset_;
@@ -743,7 +760,14 @@ class SelectQuery final : public Query {
   // passed over too); otherwise the result is computed and the row kept,
   // the last one dropped if there are too many. Then sorted; ties keep the
   // order rows were read in.
-  Status sort() {
+  //
+  // When the reading order gives the first `presorted` terms (M6-5c-2: a
+  // partial sort), the rows come in blocks of equal such keys, each sorted
+  // on its own when the next begins; SQLite's LIMIT+OFFSET counter counts
+  // the rows kept while it is positive, and once it is down to nothing at
+  // a block's end the reading stops: the next block's first row, read, is
+  // not kept. Within a block, the rows kept past that count are as above.
+  Status sort(std::size_t presorted) {
     // OP_OffsetLimit: LIMIT plus a positive OFFSET; none for a negative
     // LIMIT or an overflowing sum.
     std::int64_t keep = -1;
@@ -755,23 +779,62 @@ class SelectQuery final : public Query {
         keep += offset_;
       }
     }
-    const bool deferred = defer_ && select_.limit != sql::kNoExpr;  // p->iLimit, nPrefixReg > 0
-    const auto later = [this](const Sorted& a, const Sorted& b) {  // a after b
-      const int c = compare_keys(a.keys, b.keys);
-      return c != 0 ? c > 0 : a.sequence > b.sequence;
-    };
-    // With a LIMIT, a max-heap of the rows kept: the last one on top.
-    const auto heap_order = [&later](const Sorted& a, const Sorted& b) { return later(b, a); };
+    sorter_.counter = keep;
+    sorter_.presorted = presorted;
+    sorter_.deferred = defer_ && select_.limit != sql::kNoExpr;  // p->iLimit, nPrefixReg > 0
+    sorted_ = true;
+    return fill();
+  }
+
+  // A row read, its keys computed, not kept yet: the first of the next
+  // block (with its result columns computed so far and the row itself).
+  struct Pending {
+    Sorted sorted;
+    std::vector<std::optional<Value>> computed;
+    Row row;
+  };
+
+  // The sorter's state (pushOntoSorter): the LIMIT+OFFSET counter
+  // (OP_IfNotZero), the rows the block keeps once it is down, the terms the
+  // reading order gives, whether result columns wait for the keys.
+  struct SorterState {
+    std::int64_t counter = -1;
+    std::int64_t cap = -1;
     std::uint64_t sequence = 0;
+    std::size_t presorted = 0;
+    bool deferred = false;
+    std::optional<Pending> pending;
+  };
+
+  // a after b in the sorter's order; ties in the order rows were read in.
+  bool later(const Sorted& a, const Sorted& b) const {
+    const int c = compare_keys(a.keys, b.keys);
+    return c != 0 ? c > 0 : a.sequence > b.sequence;
+  }
+
+  // The next block into rows_, sorted: every row without a partial order;
+  // else the rows up to the next block's first row, which is kept for the
+  // block after, unless the counter is down (the reading stops there).
+  Status fill() {
+    for (const Sorted& done : rows_) buffered_.remove(Buffered::of(done.keys) + Buffered::of(done.values));
+    rows_.clear();
+    index_ = 0;
+    sorter_.cap = -1;
+    if (sorter_.pending) {
+      Pending p = std::move(*sorter_.pending);
+      sorter_.pending.reset();
+      const Status kept = keep_row(std::move(p.sorted), std::move(p.computed), p.row);
+      if (!kept.ok()) return kept;
+    }
     Row row;  // its memory reused from row to row
     for (;;) {
       Result<bool> found = next_row(&row);
       if (!found.ok()) return found.status();
       if (!found.value()) break;
       Sorted s;
-      s.sequence = sequence++;
+      s.sequence = sorter_.sequence++;
       std::vector<std::optional<Value>> computed(select_.results.size());
-      if (!deferred) {  // the result first (innerLoopLoadRow), then the keys
+      if (!sorter_.deferred) {  // the result first (innerLoopLoadRow), then the keys
         for (std::size_t r = 0; r < select_.results.size(); ++r) {
           Result<Value> v = evaluator_.result(select_.results[r], scanner_ ? &row : nullptr);
           if (!v.ok()) return v.status();
@@ -793,44 +856,61 @@ class SelectQuery final : public Query {
         if (!v.ok()) return v.status();
         s.keys.push_back(std::move(v).value());
       }
-      if (keep >= 0 && rows_.size() == static_cast<std::size_t>(keep) &&
-          compare_keys(s.keys, rows_.front().keys) >= 0) {
-        continue;  // it would not be kept: no result computed
+      if (sorter_.presorted > 0 && !rows_.empty() && compare_keys(s.keys, rows_.front().keys, sorter_.presorted) != 0) {
+        // A new block: the one before is output (OP_Compare, OP_Gosub),
+        // then the reading stops if the counter is down (OP_IfNot).
+        if (sorter_.counter != 0) sorter_.pending = Pending{std::move(s), std::move(computed), row};
+        break;
       }
-      for (std::size_t r = 0; r < select_.results.size(); ++r) {
-        if (computed[r]) {
-          s.values.push_back(std::move(*computed[r]));
-          continue;
-        }
-        Result<Value> v = evaluator_.result(select_.results[r], scanner_ ? &row : nullptr);
-        if (!v.ok()) return v.status();
-        s.values.push_back(std::move(v).value());
-      }
-      // The sorter's record (pushOntoSorter, OP_MakeRecord): the keys, a
-      // sequence number when there is a LIMIT (no SORTFLAG_UseSorter), and
-      // the result columns no key stands for.
-      if (c_.max_value_size < Buffered::of(s.keys) + Buffered::of(s.values) + 32) {
-        std::vector<Value> record = s.keys;
-        if (select_.limit != sql::kNoExpr) record.push_back(Value::of_integer(static_cast<std::int64_t>(s.sequence)));
-        for (std::size_t r = 0; r < s.values.size(); ++r) {
-          if (!keyed(r)) record.push_back(s.values[r]);
-        }
-        if (record_size(record) > c_.max_value_size) return kValueTooBig;
-      }
-      const Status room = buffered_.add(Buffered::of(s.keys) + Buffered::of(s.values));
-      if (!room.ok()) return room;
-      rows_.push_back(std::move(s));
-      if (keep >= 0) {
-        std::push_heap(rows_.begin(), rows_.end(), heap_order);
-        if (rows_.size() > static_cast<std::size_t>(keep)) {
-          std::pop_heap(rows_.begin(), rows_.end(), heap_order);
-          buffered_.remove(Buffered::of(rows_.back().keys) + Buffered::of(rows_.back().values));
-          rows_.pop_back();
-        }
-      }
+      const Status kept = keep_row(std::move(s), std::move(computed), row);
+      if (!kept.ok()) return kept;
     }
-    std::sort(rows_.begin(), rows_.end(), [&later](const Sorted& a, const Sorted& b) { return later(b, a); });
-    sorted_ = true;
+    std::sort(rows_.begin(), rows_.end(), [this](const Sorted& a, const Sorted& b) { return later(b, a); });
+    return Status::Ok();
+  }
+
+  // A row into the block: passed over when the counter is down and it
+  // would not be kept (no result computed), else its result columns
+  // computed and the row kept, the block's last dropped past its share.
+  Status keep_row(Sorted s, std::vector<std::optional<Value>> computed, const Row& row) {
+    // A max-heap of the block's rows once the counter is down: the last on top.
+    const auto heap_order = [this](const Sorted& a, const Sorted& b) { return later(b, a); };
+    if (sorter_.cap >= 0 && rows_.size() == static_cast<std::size_t>(sorter_.cap) &&
+        compare_keys(s.keys, rows_.front().keys) >= 0) {
+      return Status::Ok();
+    }
+    for (std::size_t r = 0; r < select_.results.size(); ++r) {
+      if (computed[r]) {
+        s.values.push_back(std::move(*computed[r]));
+        continue;
+      }
+      Result<Value> v = evaluator_.result(select_.results[r], scanner_ ? &row : nullptr);
+      if (!v.ok()) return v.status();
+      s.values.push_back(std::move(v).value());
+    }
+    // The sorter's record (pushOntoSorter, OP_MakeRecord): the keys, a
+    // sequence number when there is a LIMIT (no SORTFLAG_UseSorter), and
+    // the result columns no key stands for.
+    if (c_.max_value_size < Buffered::of(s.keys) + Buffered::of(s.values) + 32) {
+      std::vector<Value> record = s.keys;
+      if (select_.limit != sql::kNoExpr) record.push_back(Value::of_integer(static_cast<std::int64_t>(s.sequence)));
+      for (std::size_t r = 0; r < s.values.size(); ++r) {
+        if (!keyed(r)) record.push_back(s.values[r]);
+      }
+      if (record_size(record) > c_.max_value_size) return kValueTooBig;
+    }
+    const Status room = buffered_.add(Buffered::of(s.keys) + Buffered::of(s.values));
+    if (!room.ok()) return room;
+    rows_.push_back(std::move(s));
+    if (sorter_.cap >= 0) {  // the counter down: the block's last dropped
+      std::push_heap(rows_.begin(), rows_.end(), heap_order);
+      std::pop_heap(rows_.begin(), rows_.end(), heap_order);
+      buffered_.remove(Buffered::of(rows_.back().keys) + Buffered::of(rows_.back().values));
+      rows_.pop_back();
+    } else if (sorter_.counter > 0 && --sorter_.counter == 0) {
+      sorter_.cap = static_cast<std::int64_t>(rows_.size());  // from now on the block keeps this many
+      std::make_heap(rows_.begin(), rows_.end(), heap_order);
+    }
     return Status::Ok();
   }
 
@@ -855,10 +935,12 @@ class SelectQuery final : public Query {
     return false;
   }
 
-  // The ORDER BY comparison of two rows' keys: <0, 0 or >0.
-  int compare_keys(const std::vector<Value>& a, const std::vector<Value>& b) const {
+  // The ORDER BY comparison of two rows' keys (the first `terms` of them):
+  // <0, 0 or >0.
+  int compare_keys(const std::vector<Value>& a, const std::vector<Value>& b,
+                   std::size_t terms = static_cast<std::size_t>(-1)) const {
     const std::vector<sql::OrderItem>& order = select_.order_by;
-    for (std::size_t i = 0; i < order.size(); ++i) {
+    for (std::size_t i = 0; i < order.size() && i < terms; ++i) {
       const Value& x = a[i];
       const Value& y = b[i];
       const bool desc = order[i].order == sql::SortOrder::kDesc;
@@ -889,6 +971,7 @@ class SelectQuery final : public Query {
   std::int64_t offset_ = 0;
   bool single_done_ = false;
   bool sorted_ = false;
+  SorterState sorter_;
   std::vector<Sorted> rows_;
   Buffered buffered_;
   std::size_t index_ = 0;

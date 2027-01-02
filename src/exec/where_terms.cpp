@@ -35,9 +35,16 @@ bool constant_for_scan(const sql::Statement& st, const sql::BoundStatement& bind
 
 void WhereTerms::analyze(const std::vector<ExprId>& where_terms) {
   terms_.clear();
+  conjuncts_ = where_terms;
   if (table_ == nullptr || table_->table == nullptr) return;
   std::vector<ColumnTerm> virtual_terms;
-  for (const ExprId id : where_terms) column_terms(id, &terms_, &virtual_terms);
+  for (const ExprId id : where_terms) {
+    const std::size_t plain = terms_.size();
+    const std::size_t virtuals = virtual_terms.size();
+    column_terms(id, &terms_, &virtual_terms);
+    for (std::size_t i = plain; i < terms_.size(); ++i) terms_[i].source = id;
+    for (std::size_t i = virtuals; i < virtual_terms.size(); ++i) virtual_terms[i].source = id;
+  }
   terms_.insert(terms_.end(), virtual_terms.begin(), virtual_terms.end());
 }
 
@@ -97,6 +104,18 @@ std::optional<bool> WhereTerms::not_null_test(ExprId id) const {
   if (b.ref != sql::Ref::kColumn || b.column < 0 || b.column == table_->table->rowid_alias) return std::nullopt;
   if (!table_->table->columns[static_cast<std::size_t>(b.column)].not_null) return std::nullopt;
   return e.kind == ExprKind::kNotNull;
+}
+
+bool WhereTerms::is_column_ref(ExprId id) const {
+  while (node(id).kind == ExprKind::kCollate) id = node(id).left;
+  const sql::BoundExpr& b = bound(id);
+  return b.ref == sql::Ref::kRowid || (b.ref == sql::Ref::kColumn && b.column >= 0);
+}
+
+bool WhereTerms::is_equality(ExprId id) const {
+  const Expr& e = node(id);
+  const bool eq = (e.kind == ExprKind::kBinary && e.op == Tk::kEq) || (e.kind == ExprKind::kIs && !bound(id).truth);
+  return eq && (is_column_ref(e.left) || is_column_ref(e.right));
 }
 
 Tk WhereTerms::mirrored(Tk op) {

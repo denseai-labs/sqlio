@@ -25,6 +25,7 @@
 #include "storage/schema.h"
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -80,6 +81,13 @@ enum class IndexSeek : std::uint8_t { kAtOrAfter, kAfter, kBefore };
 Result<std::optional<std::vector<sqlite_format::Value>>> index_entry_near(
     Pager& pager, PageNumber root, const std::vector<sqlite_format::Value>& probe,
     const std::vector<sqlite_format::KeyColumn>& columns, IndexSeek seek);
+
+// The last entry `before` holds for, or nullopt; `before` must hold for a
+// leading run of the entries in key order and for none after it (M6-5c-2:
+// a backwards scan from a bound that is no entry's key, such as a
+// prefix's end).
+Result<std::optional<std::vector<sqlite_format::Value>>> last_index_entry_before(
+    Pager& pager, PageNumber root, const std::function<bool(const std::vector<sqlite_format::Value>&)>& before);
 
 // The first entry >= `probe` (which may be a prefix), or nullopt.
 Result<std::optional<std::vector<sqlite_format::Value>>> first_index_entry_at_or_after(

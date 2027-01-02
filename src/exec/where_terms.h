@@ -33,6 +33,7 @@ struct ColumnTerm {
   std::vector<sql::ExprId> values;  // one, or an IN list's; none for IS NULL
   sql::Comparison comparison;
   bool is_null = false;           // x IS NULL (ISNULL): the NULL key, whatever the affinity
+  sql::ExprId source = sql::kNoExpr;  // the WHERE term it comes from (BETWEEN's for its virtual ones)
 };
 
 class WhereTerms {
@@ -48,6 +49,10 @@ class WhereTerms {
   // appends them). References into terms() stay valid until the next call.
   void analyze(const std::vector<sql::ExprId>& where_terms);
   const std::vector<ColumnTerm>& terms() const noexcept { return terms_; }
+  // The WHERE's terms given to analyze(), in order.
+  const std::vector<sql::ExprId>& conjuncts() const noexcept { return conjuncts_; }
+  const PlanTable* table() const noexcept { return table_; }
+  const std::vector<sql::ResultItem>* results() const noexcept { return results_; }
 
   // sqlite3IndexAffinityOk and the index column's collation, for `term` on
   // key position `i` of `index`: IS NULL fits any column, the rowid any
@@ -78,6 +83,11 @@ class WhereTerms {
   // KEY aside): the constant SQLite's resolver makes of it (resolveExprStep):
   // false and true. Nothing for another term.
   std::optional<bool> not_null_test(sql::ExprId id) const;
+  // A column or the rowid (under COLLATE): exprMightBeIndexed's test.
+  bool is_column_ref(sql::ExprId id) const;
+  // An = or IS (not IS TRUE/FALSE) with a column or the rowid on a side:
+  // SQLite's WO_EQ or WO_IS term.
+  bool is_equality(sql::ExprId id) const;
   // The comparison with its sides swapped (a < b as b > a).
   static sql::Tk mirrored(sql::Tk op);
 
@@ -88,6 +98,7 @@ class WhereTerms {
   const sql::BoundStatement& b_;
   const std::vector<sql::ResultItem>* results_;
   const PlanTable* table_;
+  std::vector<sql::ExprId> conjuncts_;
   std::vector<ColumnTerm> terms_;
 };
 

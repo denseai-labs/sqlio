@@ -355,6 +355,76 @@ TEST(IndexAccessDifferentialTest, TheLikeOptimizationIsNotModelled) {
   EXPECT_NE(show_rows(r.sqlio.rows), show_rows(r.sqlite.rows));  // in another order
 }
 
+// An ORDER BY answered by an index's order (M6-5c-2): no sort, the index
+// read forwards or backwards, ties in its order, a LIMIT stopping the
+// reading; a partial order sorted block by block.
+TEST(IndexAccessDifferentialTest, AnOrderByReadsInAnIndexsOrder) {
+  SqlDifferential d;
+  same(d, "CREATE TABLE o(id INTEGER PRIMARY KEY, a INTEGER, b TEXT, c, n); CREATE INDEX o_a ON o(a);"
+          "CREATE INDEX o_ab ON o(a, b DESC);"
+          "INSERT INTO o VALUES (1, 2, 'x', 1, NULL), (2, 1, 'y', 2, 1), (3, 2, 'x', 3, NULL), (4, 1, 'z', 4, 2),"
+          " (5, NULL, 'w', 5, 3), (6, 3, 'x', -9223372036854775808, 4), (7, 2, 'Y', 7, NULL), (8, 1, 'y', 8, 5);");
+  same(d, "SELECT id, a FROM o ORDER BY a; SELECT id, a FROM o ORDER BY a DESC; SELECT id FROM o ORDER BY a, b DESC;"
+          "SELECT id FROM o ORDER BY a DESC, b; SELECT id FROM o ORDER BY a, b; SELECT id FROM o WHERE a = 2 ORDER BY b;"
+          "SELECT id FROM o WHERE a = 2 ORDER BY b DESC; SELECT id FROM o WHERE a = 2 ORDER BY rowid DESC;"
+          "SELECT id FROM o WHERE a = 1 ORDER BY rowid; SELECT id FROM o WHERE a > 1 ORDER BY a DESC LIMIT 2;"
+          "SELECT id FROM o ORDER BY a LIMIT 3 OFFSET 2; SELECT id FROM o WHERE a IN (1, 2) ORDER BY a, b DESC;"
+          "SELECT id FROM o WHERE a IN (1, 2) ORDER BY a DESC, b; SELECT id FROM o WHERE a IN (2, 1) ORDER BY b;"
+          "SELECT id FROM o WHERE a IN (1, 2) ORDER BY a, b; SELECT id FROM o ORDER BY b COLLATE NOCASE, id;"
+          "SELECT id FROM o ORDER BY a NULLS LAST; SELECT id FROM o ORDER BY a DESC NULLS FIRST;"
+          "SELECT id FROM o ORDER BY a NULLS FIRST; SELECT id FROM o ORDER BY rowid DESC NULLS FIRST LIMIT 3;"
+          "SELECT id FROM o WHERE a BETWEEN 1 AND 2 ORDER BY a DESC, b; SELECT a, b FROM o ORDER BY a, b DESC LIMIT 4;");
+  // The sixth row (a = 3, the largest) overflows abs(c): read in o_a's
+  // order, a LIMIT stops before it; backwards it is the first.
+  const std::pair<std::string, Verdict> limits[] = {
+      {"SELECT abs(c) FROM o ORDER BY a LIMIT 3", Verdict::kSame},
+      {"SELECT abs(c) FROM o WHERE a < 3 ORDER BY a DESC LIMIT 2", Verdict::kSame},
+      {"SELECT abs(c) FROM o ORDER BY a DESC LIMIT 1", Verdict::kBothFailed},
+  };
+  for (const auto& [statement, verdict] : limits) {
+    const SqlDifferential::Result r = d.run(statement);
+    EXPECT_EQ(r.verdict, verdict) << statement << ": " << r.detail;
+  }
+  // A partial order (p_ac gives a, not abs(c)): each block of equal a
+  // sorted when the next begins; with a LIMIT the reading stops at a
+  // block's end once enough rows are kept, the next block's first row read
+  // (its ORDER BY keys evaluated) and not kept.
+  same(d, "CREATE TABLE p(id INTEGER PRIMARY KEY, a, c); CREATE INDEX p_ac ON p(a, c);"
+          "INSERT INTO p VALUES (1, 1, 3), (2, 1, -1), (3, 1, 2), (4, 2, 5), (5, 3, -9223372036854775808), (6, 3, 1);");
+  const std::pair<std::string, Verdict> blocks[] = {
+      {"SELECT a, c FROM p ORDER BY a, abs(c) LIMIT 2", Verdict::kSame},      // stops at block 2's first row
+      {"SELECT a, c FROM p ORDER BY a, abs(c) LIMIT 3", Verdict::kSame},      // the same
+      {"SELECT a, c FROM p ORDER BY a, abs(c) LIMIT 4", Verdict::kBothFailed},  // reads block 3's first row
+      {"SELECT a, c FROM p ORDER BY a, abs(c) LIMIT 1 OFFSET 3", Verdict::kBothFailed},
+      {"SELECT a, c FROM p ORDER BY a DESC, abs(c) LIMIT 1", Verdict::kBothFailed},
+      {"SELECT a, c FROM p WHERE a < 3 ORDER BY a, -c", Verdict::kSame},
+  };
+  for (const auto& [statement, verdict] : blocks) {
+    const SqlDifferential::Result r = d.run(statement);
+    EXPECT_EQ(r.verdict, verdict) << statement << ": " << r.detail;
+  }
+}
+
+// Read backwards, a range starts at the last entry before its end, a key
+// that may be no entry's (a prefix's end) and may even decode as another:
+// on a tree of several pages, every bound keeps its own entries; a range
+// open above (only a lower bound, evaluated after the seek) too.
+TEST(IndexAccessDifferentialTest, ABackwardsRangeStartsAtItsEnd) {
+  SqlDifferential d;
+  std::string rows = "CREATE TABLE w(id INTEGER PRIMARY KEY, k INTEGER, v); CREATE INDEX w_k ON w(k);";
+  for (int i = 1; i <= 200; ++i) rows += "INSERT INTO w VALUES (" + std::to_string(i) + ", " + std::to_string(i) + ", 0);";
+  same(d, rows);
+  std::string reads;
+  for (const int n : {1, 2, 5, 9, 10, 50, 100, 150, 199, 200}) {
+    reads += "SELECT id FROM w WHERE k <= " + std::to_string(n) + " ORDER BY k DESC LIMIT 2;";
+    reads += "SELECT id FROM w WHERE k BETWEEN 1 AND " + std::to_string(n) + " ORDER BY k DESC LIMIT 2;";
+  }
+  reads += "SELECT id FROM w WHERE k > 190 ORDER BY k DESC; SELECT id FROM w WHERE k IN (3, 7, 150, 151, 152) ORDER BY k DESC;"
+           "BEGIN; DELETE FROM w WHERE k IN (5, 7, 151); SELECT id FROM w WHERE k BETWEEN 1 AND 10 ORDER BY k DESC;"
+           "SELECT id FROM w WHERE k IN (3, 7, 150, 151, 152) ORDER BY k DESC; ROLLBACK;";
+  same(d, reads);
+}
+
 // With no usable term, a SELECT reads a narrower covering index instead of
 // the table, as SQLite does: its order, and so which rows a LIMIT keeps.
 // Not when the rowid order gives the ORDER BY: SQLite keeps the table

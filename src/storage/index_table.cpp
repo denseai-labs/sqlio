@@ -14,7 +14,6 @@ using sqlite_format::Value;
 constexpr Status kPendingCommit(StatusCode::kMisuse, "an earlier commit's changes are still pending");
 constexpr Status kReadOnlyIndex(StatusCode::kUnsupported, "the file is read-only for sqlio");
 constexpr Status kNoRoot(StatusCode::kMisuse, "a created index's commit gave it no root page");
-constexpr Status kReverseBound(StatusCode::kUnsupported, "a reverse index scan to a prefix's end");
 
 
 }  // namespace
@@ -51,15 +50,24 @@ Result<TableBase::Rows> BtreeIndexBase::scan(const KeyRange& range, std::size_t 
   std::vector<Value> probe;  // empty: before every entry
   btree::IndexSeek seek = range.reverse ? btree::IndexSeek::kBefore : btree::IndexSeek::kAtOrAfter;
   const std::optional<std::string>& from = range.reverse ? range.end : range.start;
-  if (from) {
+  // A backwards scan from its (exclusive) end starts at the last entry
+  // whose key sorts before it, compared as keys (M6-5c-2): the end may be
+  // no entry's key (a prefix's end), which may even decode as another.
+  const bool from_bound = range.reverse && from.has_value();
+  if (from && !range.reverse) {
     Result<std::vector<Value>> decoded = sqlite_format::decode_index_key(*from, definition_.key);
-    if (!decoded.ok()) return range.reverse ? kReverseBound : decoded.status();
+    if (!decoded.ok()) return decoded.status();
     probe = std::move(decoded).value();
-    if (!range.reverse) seek = range.start_inclusive ? btree::IndexSeek::kAtOrAfter : btree::IndexSeek::kAfter;
+    seek = range.start_inclusive ? btree::IndexSeek::kAtOrAfter : btree::IndexSeek::kAfter;
   }  // (an empty probe: before every entry forward, after every one in reverse)
+  bool first = true;
   for (;;) {
     Result<std::optional<std::vector<Value>>> entry =
-        btree::index_entry_near(pager_, definition_.root, probe, definition_.key, seek);
+        first && from_bound ? btree::last_index_entry_before(
+                                  pager_, definition_.root,
+                                  [&](const std::vector<Value>& e) { return index_key_of(definition_, e) < *from; })
+                            : btree::index_entry_near(pager_, definition_.root, probe, definition_.key, seek);
+    first = false;
     if (!entry.ok()) return entry.status();
     if (!entry.value()) return result;
     SQLIO_TEST_POINT("storage.index_table.scan.entry");

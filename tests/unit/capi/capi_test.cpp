@@ -522,6 +522,52 @@ std::vector<std::string> length_scenario(const std::string& dir, const char* fil
   return out;
 }
 
+// A LIMIT bound as a parameter weighs the ORDER BY's sort as a literal
+// would (M6-5c-2): SQLite re-prepares on each binding (sqlite3ExprIsInteger
+// with a bound value), sqlio plans at each run. The plan shows on an empty
+// table: a range through t_a evaluates its bound (an overflow), a scan of
+// t_b in its order does not. One statement, bound again each time.
+template <class Api>
+std::vector<std::string> limit_binding_scenario(const std::string& dir, const char* file) {
+  std::vector<std::string> out;
+  typename Api::Db* db = nullptr;
+  const std::string path = dir + "/" + file;
+  Api::open(path.c_str(), &db, kRwc);
+  typename Api::Stmt* st = nullptr;
+  for (const char* sql : {"CREATE TABLE t(id INTEGER PRIMARY KEY, a, b)", "CREATE INDEX t_a ON t(a)",
+                          "CREATE INDEX t_b ON t(b)"}) {
+    Api::prepare(db, sql, -1, &st, nullptr);
+    Api::step(st);
+    Api::finalize(st);
+  }
+  Api::prepare(db, "SELECT id FROM t WHERE a > abs(-9223372036854775808) ORDER BY b LIMIT ?", -1, &st, nullptr);
+  const auto step = [&](const std::string& bound) {
+    const int rc = Api::step(st);
+    out.push_back(bound + " -> " + std::to_string(rc) + " " + std::to_string(Api::extended_errcode(db)));
+    Api::reset(st);
+  };
+  for (const std::int64_t limit : {1, 10, 2, 0, 100000, 1}) {
+    Api::bind_int64(st, 1, limit);
+    step(std::to_string(limit));
+  }
+  Api::bind_null(st, 1);
+  step("NULL");
+  Api::bind_double(st, 1, 1.0);
+  step("1.0");
+  Api::finalize(st);
+  Api::close(db);
+  return out;
+}
+
+TEST(CApiTest, ABoundLimitWeighsTheSortAsInSqlite) {
+  TempDir dir;
+  const std::vector<std::string> theirs = limit_binding_scenario<Theirs>(dir.path().string(), "theirs.db");
+  const std::vector<std::string> ours = limit_binding_scenario<Ours>(dir.path().string(), "ours.db");
+  ASSERT_EQ(theirs.size(), ours.size());
+  for (std::size_t i = 0; i < theirs.size(); ++i) EXPECT_EQ(ours[i], theirs[i]) << "binding " << i;
+  EXPECT_NE(theirs[0], theirs[1]) << "LIMIT 1 and LIMIT 10 choose different paths";
+}
+
 TEST(CApiTest, LengthLimitHoldsInStatementsAsInSqlite) {
   TempDir dir;
   const std::vector<std::string> theirs = length_scenario<Theirs>(dir.path().string(), "theirs.db");

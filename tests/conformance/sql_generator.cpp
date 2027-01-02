@@ -281,7 +281,6 @@ std::string SqlGenerator::select() {
   std::string s = "SELECT ";
   unsigned results = 0;
   std::vector<std::string> aliases;
-  std::size_t from_end = 0;  // where NOT INDEXED goes after the table
   if (t != nullptr && chance(15)) {
     s += chance(50) ? "*" : t->name + ".*";
     results = static_cast<unsigned>(t->columns.size()) + (t->has_key ? 1 : 0);
@@ -302,17 +301,10 @@ std::string SqlGenerator::select() {
     // index, so the rows an error leaves before it, and which row fails
     // first, stay comparable whichever index either would choose.
     s += " FROM " + quoted(t->name) + hint();
-    from_end = s.size();
     if (chance(70)) s += " WHERE " + condition(t, 3);
   }
-  if (chance(t != nullptr ? 50 : 15)) {
-    s += order_by(t, results, aliases);
-    // An ORDER BY answered by an index (SQLite reading in its order, a
-    // LIMIT stopping early) is M6-5c-2: until then such a SELECT keeps
-    // NOT INDEXED in indexed_reads_ too (added after the draws, so that
-    // the workload stays the seed's).
-    if (indexed_reads_ && t != nullptr) s.insert(from_end, " NOT INDEXED");
-  }
+  // With indexed_reads_ an ORDER BY goes through an index too (M6-5c-2).
+  if (chance(t != nullptr ? 50 : 15)) s += order_by(t, results, aliases);
   return s;
 }
 

@@ -688,14 +688,15 @@ Result<bool> delete_index_entry(Pager& pager, PageNumber root, const std::vector
   return true;
 }
 
-Result<std::optional<std::vector<Value>>> index_entry_near(Pager& pager, PageNumber root,
-                                                            const std::vector<Value>& probe,
-                                                            const std::vector<KeyColumn>& columns, IndexSeek seek) {
-  // Walk down remembering the nearest interior entry on the wanted side of
-  // the probe seen so far; the answer is the nearest leaf entry, or that
-  // interior entry. Forward: the first entry >= (kAtOrAfter) or > (kAfter)
-  // the probe; reverse: the last entry < it (kBefore).
-  const bool forward = seek == IndexSeek::kAtOrAfter || seek == IndexSeek::kAfter;
+namespace {
+
+// The entry nearest a point: the first entry `past` holds for (forward),
+// or the last it does not (backwards); `past` holds for no entry before
+// one it holds for. Walk down remembering the nearest interior entry on the
+// wanted side seen so far; the answer is the nearest leaf entry, or that
+// interior entry.
+Result<std::optional<std::vector<Value>>> entry_near(Pager& pager, PageNumber root, bool forward,
+                                                     const std::function<bool(const std::vector<Value>&)>& past) {
   std::optional<Bytes> candidate;
   PageNumber number = root;
   for (int depth = 0;; ++depth) {
@@ -704,19 +705,15 @@ Result<std::optional<std::vector<Value>>> index_entry_near(Pager& pager, PageNum
     if (!loaded.ok()) return loaded.status();
     const Node& node = loaded.value();
     if (!node.index) return kNotAnIndex;
-    // lo: the first cell whose entry is past the probe in the forward
-    // sense (>= for kAtOrAfter and kBefore, > for kAfter).
-    const bool strict = seek == IndexSeek::kAfter;
-    // An empty probe in reverse stands after every entry (the last one).
-    std::size_t lo = !forward && probe.empty() ? node.cells.size() : 0;
+    // lo: the first cell whose entry is past the point.
+    std::size_t lo = 0;
     std::size_t hi = node.cells.size();
     while (lo < hi) {
       const std::size_t mid = lo + (hi - lo) / 2;
       const Result<std::vector<Value>> key =
           cell_entry(pager, node.leaf ? node.cells[mid] : rest_of(node.cells[mid]));
       if (!key.ok()) return key.status();
-      const int c = sqlite_format::compare_keys(key.value(), probe, columns);
-      if (strict ? c <= 0 : c < 0) {
+      if (!past(key.value())) {
         lo = mid + 1;
       } else {
         hi = mid;
@@ -742,6 +739,29 @@ Result<std::optional<std::vector<Value>>> index_entry_near(Pager& pager, PageNum
     }
     number = lo < node.cells.size() ? cell_left_child(node.cells[lo]) : node.right_child;
   }
+}
+
+}  // namespace
+
+Result<std::optional<std::vector<Value>>> index_entry_near(Pager& pager, PageNumber root,
+                                                            const std::vector<Value>& probe,
+                                                            const std::vector<KeyColumn>& columns, IndexSeek seek) {
+  // Forward: the first entry >= (kAtOrAfter) or > (kAfter) the probe;
+  // reverse: the last entry < it (kBefore). An empty probe in reverse
+  // stands after every entry (the last one).
+  const bool forward = seek == IndexSeek::kAtOrAfter || seek == IndexSeek::kAfter;
+  const bool strict = seek == IndexSeek::kAfter;
+  const bool after_all = !forward && probe.empty();
+  return entry_near(pager, root, forward, [&](const std::vector<Value>& key) {
+    if (after_all) return false;
+    const int c = sqlite_format::compare_keys(key, probe, columns);
+    return strict ? c > 0 : c >= 0;
+  });
+}
+
+Result<std::optional<std::vector<Value>>> last_index_entry_before(
+    Pager& pager, PageNumber root, const std::function<bool(const std::vector<Value>&)>& before) {
+  return entry_near(pager, root, false, [&](const std::vector<Value>& key) { return !before(key); });
 }
 
 Result<std::optional<std::vector<Value>>> first_index_entry_at_or_after(

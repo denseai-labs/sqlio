@@ -89,16 +89,16 @@ class LoopList {
         }
       }
     }
-    // whereLoopFindLesser: no two loops kept are one no costlier than the
-    // other in both, so dropping the template when any kept loop beats it,
-    // else putting it in place of the first it beats and removing the rest
-    // it beats, keeps what SQLite keeps.
+    // whereLoopFindLesser, among the loops of the same iSortIdx: no two of
+    // them kept are one no costlier than the other in both, so dropping the
+    // template when any beats it, else putting it in place of the first it
+    // beats and removing the rest it beats, keeps what SQLite keeps.
     for (const WhereLoop& p : loops_) {
-      if (p.cost <= t.cost && p.rows <= t.rows) return;
+      if (p.sort_index == t.sort_index && p.cost <= t.cost && p.rows <= t.rows) return;
     }
     bool placed = false;
     for (std::size_t i = 0; i < loops_.size();) {
-      if (t.cost <= loops_[i].cost && t.rows <= loops_[i].rows) {
+      if (loops_[i].sort_index == t.sort_index && t.cost <= loops_[i].cost && t.rows <= loops_[i].rows) {
         if (!placed) {
           loops_[i] = t;
           placed = true;
@@ -123,9 +123,9 @@ class LoopList {
 class IndexLoops {
  public:
   IndexLoops(const WhereTerms& where, const IndexDefinition& index, int position, bool covering, int ratio,
-             bool not_null_key, LoopList* list)
+             bool not_null_key, const OrderPlanner* order, int sort_index, LoopList* list)
       : where_(where), index_(index), position_(position), covering_(covering), ratio_(ratio),
-        not_null_key_(not_null_key), list_(list) {}
+        not_null_key_(not_null_key), order_(order), sort_index_(sort_index), list_(list) {}
 
   // Each equality prefix and the ranges after it, from key position
   // eq.size(); `in_keys`: the keys the prefix's IN lists make; `lower`: a
@@ -193,6 +193,8 @@ class IndexLoops {
     if (!covering_) cost = sql::log_estimate_add(cost, rows + 16);
     loop.cost = cost + in_values;
     loop.rows = rows + in_values;
+    loop.sort_index = sort_index_;
+    if (order_ != nullptr) loop.rows = order_->adjusted_rows(loop);
     list_->insert(std::move(loop));
   }
 
@@ -202,22 +204,30 @@ class IndexLoops {
   bool covering_;
   int ratio_;
   bool not_null_key_;
+  const OrderPlanner* order_;
+  int sort_index_;
   LoopList* list_;
 };
 
 // The rowid's loops, in SQLite's order (its IPK loops).
-void add_rowid_loops(const WhereTerms& where, LoopList* list) {
+void add_rowid_loops(const WhereTerms& where, const OrderPlanner* order, LoopList* list) {
+  const int sort_index = order != nullptr && order->might_help(nullptr) ? 1 : 0;
+  const auto insert = [&](WhereLoop loop) {
+    loop.sort_index = sort_index;
+    if (order != nullptr) loop.rows = order->adjusted_rows(loop);
+    list->insert(std::move(loop));
+  };
   WhereLoop full;
   full.cost = kRowEstimate + 16;
   full.rows = kRowEstimate;
-  list->insert(full);
+  insert(full);
   const auto range = [&](const ColumnTerm* lower, const ColumnTerm* upper) {
     WhereLoop loop;
     loop.lower = lower;
     loop.upper = upper;
     loop.rows = range_rows(kRowEstimate, lower != nullptr, upper != nullptr);
     loop.cost = sql::log_estimate_add(kSeek, loop.rows + 16);
-    list->insert(std::move(loop));
+    insert(std::move(loop));
   };
   for (const ColumnTerm& t : where.terms()) {
     if (t.column != kRowidColumn || t.is_null) continue;
@@ -228,7 +238,7 @@ void add_rowid_loops(const WhereTerms& where, LoopList* list) {
       const int in = sql::log_estimate(t.values.size());
       loop.rows = in;
       loop.cost = sql::log_estimate_add(kSeek, 16) + in;
-      list->insert(std::move(loop));
+      insert(std::move(loop));
     } else if (t.op == Tk::kGt || t.op == Tk::kGe) {
       range(&t, nullptr);
       for (const ColumnTerm& u : where.terms()) {  // and with each upper bound
@@ -266,11 +276,68 @@ int LoopPlanner::width_ratio(const IndexDefinition& index) const {
   const sql::BindTable& t = *table_.table;
   std::uint64_t table_width = t.rowid_alias < 0 ? 1 : 0;
   for (const sql::BindColumn& c : t.columns) table_width += static_cast<std::uint64_t>(c.size_estimate);
+  return (15 * index_width(index)) / sql::log_estimate(table_width * 4);
+}
+
+// szIdxRow: LogEst of four times the index row's estimated width, the
+// rowid included (estimateIndexWidth).
+int LoopPlanner::index_width(const IndexDefinition& index) const {
+  const sql::BindTable& t = *table_.table;
   std::uint64_t width = 1;  // the rowid
   for (const int c : index.columns) {
     width += c < 0 || c == t.rowid_alias ? 1 : static_cast<std::uint64_t>(t.columns[static_cast<std::size_t>(c)].size_estimate);
   }
-  return (15 * sql::log_estimate(width * 4)) / sql::log_estimate(table_width * 4);
+  return sql::log_estimate(width * 4);
+}
+
+// sqlite3ExprCoveredByIndex: every column `id` refers to is a key column
+// of `index` (the rowid always is).
+bool LoopPlanner::covered(sql::ExprId root, const IndexDefinition& index) const {
+  std::vector<sql::ExprId> todo{root};
+  while (!todo.empty()) {
+    const sql::ExprId id = todo.back();
+    todo.pop_back();
+    const sql::BoundExpr& b = where_.bound(id);
+    if (b.ref == sql::Ref::kColumn && b.column >= 0 && b.column != table_.table->rowid_alias &&
+        std::find(index.columns.begin(), index.columns.end(), b.column) == index.columns.end()) {
+      return false;
+    }
+    if (b.ref == sql::Ref::kAlias && where_.results() != nullptr) {
+      todo.push_back((*where_.results())[static_cast<std::size_t>(b.result)].expr);
+      continue;
+    }
+    const sql::Expr& e = where_.node(id);
+    for (const sql::ExprId item : e.list) todo.push_back(item);
+    if (e.left != sql::kNoExpr) todo.push_back(e.left);
+    if (e.right != sql::kNoExpr) todo.push_back(e.right);
+  }
+  return true;
+}
+
+// The table reads a full scan of an index that does not cover costs:
+// rSize + 16, one less for each WHERE term the index covers, 20 less for an
+// = or IS, in order up to the first it does not cover (its virtual terms
+// last: BETWEEN's two, the copy of a column = column).
+int LoopPlanner::lookup_cost(const IndexDefinition& index) const {
+  int lookup = kRowEstimate + 16;
+  for (const sql::ExprId id : where_.conjuncts()) {
+    if (!covered(id, index)) return lookup;
+    lookup -= where_.is_equality(id) ? 20 : 1;
+  }
+  for (const sql::ExprId id : where_.conjuncts()) {
+    const sql::Expr& e = where_.node(id);
+    if (e.kind == sql::ExprKind::kBetween) lookup -= 2;
+    if (where_.is_equality(id) && where_.is_column_ref(e.left) && where_.is_column_ref(e.right)) lookup -= 20;
+  }
+  return lookup;
+}
+
+// whereLoopIsNoBetter: at a tie, a candidate wins only when both read an
+// index and its index row is narrower.
+bool LoopPlanner::no_better(const WhereLoop& candidate, const WhereLoop& baseline) const {
+  if (candidate.rowid() || baseline.rowid()) return true;
+  return !(index_width(*table_.indexes[static_cast<std::size_t>(candidate.position)]) <
+           index_width(*table_.indexes[static_cast<std::size_t>(baseline.position)]));
 }
 
 // Every key column NOT NULL (the rowid's alias is): SQLite's uniqNotNull.
@@ -325,34 +392,91 @@ bool LoopPlanner::shortcut(WhereLoop* loop) const {
   return false;
 }
 
-WhereLoop LoopPlanner::choose() const {
-  WhereLoop chosen;
-  if (shortcut(&chosen)) return chosen;
+ChosenLoop LoopPlanner::choose(const OrderPlanner* order) const {
+  ChosenLoop chosen;
+  if (shortcut(&chosen.loop)) {
+    if (order != nullptr) chosen.order.satisfied = static_cast<int>(order->size());  // one row: nOBSat = all
+    return chosen;
+  }
   LoopList list;
-  add_rowid_loops(where_, &list);
+  add_rowid_loops(where_, order, &list);
   if (!table_.not_indexed) {
     for (std::size_t q = table_.indexes.size(); q-- > 0 && !list.done();) {
       const IndexDefinition& index = *table_.indexes[q];
       const bool covering = covers(table_, index);
       const int ratio = width_ratio(index);
-      if (covering && !table_.writes && ratio < 15) {  // szIdxRow < szTabRow: a covering full scan
+      // iSortIdx: the probe's place, the rowid's being 1 (newest first).
+      const bool helps = order != nullptr && order->might_help(&index);
+      const int sort_index = helps ? 2 + static_cast<int>(table_.indexes.size() - 1 - q) : 0;
+      if (helps || (covering && !table_.writes && ratio < 15)) {  // its full scan
         WhereLoop full;
         full.position = static_cast<int>(q);
         full.full_scan = true;
-        full.covering = true;
+        full.covering = covering;
         full.cost = kRowEstimate + 1 + ratio;
+        if (!covering) full.cost = sql::log_estimate_add(full.cost, lookup_cost(index));
         full.rows = kRowEstimate;
+        full.sort_index = sort_index;
+        if (order != nullptr) full.rows = order->adjusted_rows(full);
         list.insert(std::move(full));
       }
-      IndexLoops(where_, index, static_cast<int>(q), covering, ratio, not_null_key(index), &list).level({}, 1, nullptr);
+      IndexLoops(where_, index, static_cast<int>(q), covering, ratio, not_null_key(index), order, sort_index, &list)
+          .level({}, 1, nullptr);
     }
   }
-  const WhereLoop* best = nullptr;
+  // wherePathSolver for one table: the cheapest, then the fewer rows, the
+  // lower unsorted cost, the narrower index; else the first.
+  struct Candidate {
+    const WhereLoop* loop = nullptr;
+    int cost = 0;
+    int unsorted = 0;
+    LoopOrder order;
+  };
+  const auto better = [&](const Candidate& c, const Candidate& best) {
+    if (best.loop == nullptr) return true;
+    if (c.cost != best.cost) return c.cost < best.cost;
+    if (c.loop->rows != best.loop->rows) return c.loop->rows < best.loop->rows;
+    if (c.unsorted != best.unsorted) return c.unsorted < best.unsorted;
+    return !no_better(*c.loop, *best.loop);
+  };
+  Candidate first;
   for (const WhereLoop& loop : list.loops()) {
-    if (!loop.rowid() && table_.rowid_order_sorts && loop.n_eq == 0) continue;
-    if (best == nullptr || loop.cost < best->cost || (loop.cost == best->cost && loop.rows < best->rows)) best = &loop;
+    const Candidate c{&loop, loop.cost, loop.cost, LoopOrder()};
+    if (better(c, first)) first = c;
   }
-  return best != nullptr ? *best : chosen;  // the rowid's full scan is always kept or beaten
+  chosen.loop = *first.loop;  // the rowid's full scan is always kept or beaten
+  if (order == nullptr) return chosen;
+  // The second pass, with the ORDER BY's sort: the first pass's rows (plus
+  // one) are the rows sorted.
+  const int sorted_rows = first.loop->rows < 0 ? 1 : first.loop->rows + 1;
+  // whereInterstageHeuristic: after an equality or IN, no loop without a term.
+  const bool constrained = !first.loop->eq.empty();
+  const int n = static_cast<int>(order->size());
+  Candidate best;
+  for (const WhereLoop& loop : list.loops()) {
+    if (constrained && loop.eq.empty() && loop.lower == nullptr && loop.upper == nullptr) continue;
+    const IndexDefinition* index = loop.rowid() ? nullptr : table_.indexes[static_cast<std::size_t>(loop.position)];
+    Candidate c{&loop, loop.cost, loop.cost, order->order_of(loop, index, false)};
+    if (c.order.satisfied >= 0 && c.order.satisfied < n) {
+      c.cost = sql::log_estimate_add(loop.cost, order->sorting_cost(sorted_rows, c.order.satisfied)) + 3;
+    } else {
+      c.unsorted -= 2;  // a slight bias to no sort
+    }
+    if (better(c, best)) best = c;
+  }
+  chosen.loop = *best.loop;
+  chosen.order = best.order;
+  // bOrderedInnerLoop: no order, but each IN value's rows in order.
+  if (chosen.order.satisfied <= 0 && !chosen.loop.one_row && !(chosen.loop.rowid() && chosen.loop.n_eq == 1)) {
+    const IndexDefinition* index =
+        chosen.loop.rowid() ? nullptr : table_.indexes[static_cast<std::size_t>(chosen.loop.position)];
+    const LoopOrder inner = order->order_of(chosen.loop, index, true);
+    if (inner.satisfied == n) {
+      chosen.ordered_inner_loop = true;
+      chosen.order.reverse = inner.reverse;
+    }
+  }
+  return chosen;
 }
 
 }  // namespace exec

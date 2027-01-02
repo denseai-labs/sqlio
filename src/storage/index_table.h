@@ -39,9 +39,8 @@ class BtreeIndexBase final : public TableBase {
   // The entry the key names (its columns and rowid), as a record; nullopt
   // if the index has none. CORRUPT for a key that is not an encoding.
   Result<std::optional<std::string>> get(std::string_view key) override;
-  // Entries in key order (both directions). A reverse scan whose end bound
-  // does not decode (prefix_end) is UNSUPPORTED until the planner needs one
-  // (M6-5c).
+  // Entries in key order (both directions); a backwards scan may start
+  // from a bound that is no entry's key (a prefix's end).
   Result<Rows> scan(const KeyRange& range, std::size_t max_rows) override;
   Status begin_commit() override;
   // A put inserts its entry (the value must be its record), replacing an

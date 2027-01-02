@@ -1,6 +1,7 @@
 #include "exec/planner.h"
 
 #include "exec/loop_planner.h"
+#include "exec/order_planner.h"
 #include "exec/where_terms.h"
 
 #include "format/index_key.h"
@@ -135,9 +136,9 @@ class Planner {
  public:
   Planner(const sql::Statement& st, const sql::BoundStatement& b, const std::vector<sql::ResultItem>* results,
           Evaluator& evaluator, const PlanTable* table)
-      : where_(st, b, results, table), evaluator_(evaluator), table_(table) {}
+      : st_(st), b_(b), where_(st, b, results, table), evaluator_(evaluator), table_(table) {}
 
-  Result<Access> run(ExprId where) {
+  Result<Access> run(ExprId where, const OrderRequest* order) {
     Access access;
     const std::vector<ExprId> terms = where == sql::kNoExpr ? std::vector<ExprId>() : conjuncts(where);
     // Constant terms, once, before the loop (whereCodeConstantTerms). SQLite
@@ -162,12 +163,24 @@ class Planner {
     // The loop, chosen from the terms' shapes before any value is
     // evaluated, as SQLite plans before it codes the loop.
     where_.analyze(terms);
-    const WhereLoop loop = LoopPlanner(where_, *table_).choose();
+    std::optional<OrderPlanner> orderer;
+    if (order != nullptr) orderer.emplace(where_, *order, st_, b_, evaluator_);
+    const ChosenLoop chosen = LoopPlanner(where_, *table_).choose(orderer ? &*orderer : nullptr);
+    const WhereLoop& loop = chosen.loop;
+    // What the reading order gives of the ORDER BY. NULLs read apart
+    // (WHERE_BIGNULL_SORT) are sorted instead: a stable sort of the rows
+    // in the loop's order puts them where SQLite reads them.
+    access.reverse = chosen.order.reverse;
+    if (order != nullptr && !chosen.order.nulls_apart && chosen.order.satisfied > 0) {
+      access.order_satisfied = static_cast<std::size_t>(chosen.order.satisfied);
+    }
     if (!loop.rowid()) {
-      if (!loop.full_scan) return index_access(loop);
+      if (!loop.full_scan) return index_access(loop, std::move(access));
       access.index.position = loop.position;
-      access.index.covering = true;
-      access.index.ranges.push_back(KeyRange::all());
+      access.index.covering = loop.covering;
+      KeyRange all = KeyRange::all();
+      all.reverse = access.reverse;
+      access.index.ranges.push_back(std::move(all));
       return access;
     }
     // A rowid = keeps every rowid bound evaluated first: SQLite puts its
@@ -280,8 +293,7 @@ class Planner {
   // The chosen index's ranges, its values evaluated in SQLite's order: the
   // equality values column by column (an IN list's in order), then the
   // bound the seek starts from; the other, the end, left to the scanner.
-  Result<Access> index_access(const WhereLoop& plan) {
-    Access access;
+  Result<Access> index_access(const WhereLoop& plan, Access access) {
     access.index.position = plan.position;
     access.index.one_row = plan.one_row;
     const IndexDefinition& index = *table_->indexes[static_cast<std::size_t>(plan.position)];
@@ -311,14 +323,18 @@ class Planner {
       }
       prefixes = std::move(next);
     }
+    // In key order the smaller key is the lower bound's (the upper's on a
+    // DESC column). The seek starts from the smaller key, or from the larger
+    // reading backwards (SQLite's bRev): that bound is evaluated now (a
+    // NULL one ends it, as SQLite's OP_IsNull on the start key); the other,
+    // the end, only once the seek found an entry (IndexAccess::end).
     const bool desc = plan.n_eq < index.key.size() && index.key[plan.n_eq].descending;
-    // The seek starts from the smaller key: the lower bound, the upper on a
-    // DESC column. That bound is evaluated now (a NULL one ends it, as
-    // SQLite's OP_IsNull on the start key); the other, the end, only once
-    // the seek found an entry (end_bound).
-    const ColumnTerm* first = desc ? plan.upper : plan.lower;
-    const ColumnTerm* second = desc ? plan.lower : plan.upper;
-    std::optional<Value> low;
+    const bool reverse = access.reverse;
+    const ColumnTerm* smaller = desc ? plan.upper : plan.lower;
+    const ColumnTerm* larger = desc ? plan.lower : plan.upper;
+    const ColumnTerm* first = reverse ? larger : smaller;
+    const ColumnTerm* second = reverse ? smaller : larger;
+    std::optional<Value> start;
     if (first != nullptr) {
       Result<std::optional<Value>> v = probe_value(*first, first->values[0]);
       if (!v.ok()) return v.status();
@@ -326,26 +342,31 @@ class Planner {
         access.empty = true;
         return access;
       }
-      low = std::move(v).value();
+      start = std::move(v).value();
     }
     std::vector<std::string> keys;
     for (const std::vector<Value>& prefix : prefixes) keys.push_back(sqlite_format::encode_index_key(prefix, index.key));
     std::sort(keys.begin(), keys.end());
     keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+    if (reverse) std::reverse(keys.begin(), keys.end());  // the IN values from the last
     std::vector<std::vector<Value>> range_prefixes;
     for (const std::string& key : keys) {
       // A superset, the WHERE deciding each row: a bound's own value is
       // included (> as >=), and NULLs below a lower-bound-less range.
       std::vector<Value> prefix = sqlite_format::decode_index_key(key, index.key).value();
       KeyRange range;
-      range.start = low ? bounded_key(prefix, *low, index.key) : key;
+      range.start = key;
       range.start_inclusive = true;
       range.end = sqlite_format::prefix_end(key);
+      range.reverse = reverse;
+      if (start && !reverse) range.start = bounded_key(prefix, *start, index.key);
+      if (start && reverse) range.end = sqlite_format::prefix_end(bounded_key(prefix, *start, index.key));
       access.index.ranges.push_back(std::move(range));
       range_prefixes.push_back(std::move(prefix));
     }
     if (second != nullptr) {
       access.index.end = DeferredBound{second->values[0], second->op, second->comparison};
+      access.index.end_is_smaller = reverse;
       access.index.prefixes = std::move(range_prefixes);
       access.index.key = index.key;
     }
@@ -353,159 +374,11 @@ class Planner {
     return access;
   }
 
+  const sql::Statement& st_;
+  const sql::BoundStatement& b_;
   WhereTerms where_;
   Evaluator& evaluator_;
   const PlanTable* table_;
-};
-
-// wherePathSatisfiesOrderBy, for one table read in rowid order.
-class OrderPlanner {
- public:
-  OrderPlanner(const sql::Statement& st, const sql::BoundStatement& b, const sql::BindTable& table,
-               const std::vector<sql::ResultItem>& results)
-      : st_(st), b_(b), table_(table), results_(results) {}
-
-  ScanOrder run(ExprId where, const std::vector<sql::OrderItem>& order_by, const Access& access) const {
-    if (access.empty || access.one_row || access.index.one_row) return ScanOrder::kAscending;  // at most one row
-    // Through an index the rows come in its order, not the rowid's: sorted
-    // (an ORDER BY answered by an index is M6-5c-2).
-    if (access.uses_index()) return ScanOrder::kNone;
-    std::vector<ExprId> terms;
-    if (where != sql::kNoExpr) {
-      std::vector<ExprId> todo{where};
-      while (!todo.empty()) {
-        const ExprId id = todo.back();
-        todo.pop_back();
-        const Expr& e = node(id);
-        if (e.kind == ExprKind::kBinary && e.op == Tk::kAnd) {
-          todo.push_back(e.right);
-          todo.push_back(e.left);
-          continue;
-        }
-        terms.push_back(id);
-      }
-    }
-    std::vector<bool> satisfied(order_by.size(), false);
-    for (std::size_t i = 0; i < order_by.size(); ++i) satisfied[i] = held_by_where(order_by[i], terms);
-    for (std::size_t i = 0; i < order_by.size(); ++i) {
-      if (satisfied[i]) continue;
-      // The first term the WHERE does not hold: the rowid, or no order.
-      if (!column_of(order_by[i]).rowid) return ScanOrder::kNone;
-      return order_by[i].order == sql::SortOrder::kDesc ? ScanOrder::kDescending : ScanOrder::kAscending;
-    }
-    return ScanOrder::kAscending;
-  }
-
- private:
-  const Expr& node(ExprId id) const { return st_.exprs[static_cast<std::size_t>(id)]; }
-  const sql::BoundExpr& bound(ExprId id) const { return b_.exprs[static_cast<std::size_t>(id)]; }
-
-  // A column of the table or the rowid; neither when `valid` is false.
-  struct Column {
-    bool valid = false;
-    bool rowid = false;
-    std::int32_t column = -1;
-    bool operator==(const Column& o) const {
-      return valid && o.valid && rowid == o.rowid && (rowid || column == o.column);
-    }
-  };
-
-  Column column_at(ExprId id) const {
-    Column c;
-    const sql::BoundExpr& b = bound(id);
-    if (b.ref == sql::Ref::kRowid) {
-      c.valid = c.rowid = true;
-    } else if (b.ref == sql::Ref::kColumn) {
-      c.valid = true;
-      c.column = b.column;
-    }
-    return c;
-  }
-
-  // The term's column (sqlite3ExprSkipCollateAndLikely, TK_COLUMN): COLLATE
-  // taken off; an alias or a result number stands for its result's
-  // expression, or for the column `*` gave.
-  Column column_of(const sql::OrderItem& item) const {
-    ExprId id = item.expr;
-    if (item.result >= 0) {
-      const sql::ResultItem& r = results_[static_cast<std::size_t>(item.result)];
-      if (r.expr == sql::kNoExpr) {
-        Column c;
-        c.valid = true;
-        c.rowid = r.column == table_.rowid_alias;
-        c.column = r.column;
-        return c;
-      }
-      id = r.expr;
-    }
-    return column_under(id);
-  }
-
-  // The column an expression is, through aliases and COLLATE.
-  Column column_under(ExprId id) const {
-    for (;;) {
-      if (id == sql::kNoExpr) return Column();
-      const sql::BoundExpr& b = bound(id);
-      if (b.ref == sql::Ref::kAlias) {
-        id = results_[static_cast<std::size_t>(b.result)].expr;
-        continue;
-      }
-      if (b.ref == sql::Ref::kColumn || b.ref == sql::Ref::kRowid) return column_at(id);
-      const Expr& e = node(id);
-      if (e.kind != ExprKind::kCollate) return Column();
-      id = e.left;
-    }
-  }
-
-  // The column node itself (for its affinity), through aliases and COLLATE.
-  ExprId column_node(ExprId id) const {
-    for (;;) {
-      const sql::BoundExpr& b = bound(id);
-      if (b.ref == sql::Ref::kAlias) {
-        id = results_[static_cast<std::size_t>(b.result)].expr;
-        continue;
-      }
-      if (b.ref == sql::Ref::kColumn || b.ref == sql::Ref::kRowid) return id;
-      if (node(id).kind != ExprKind::kCollate) return sql::kNoExpr;
-      id = node(id).left;
-    }
-  }
-
-  bool is_constant(ExprId root) const { return constant_for_scan(st_, b_, &results_, root); }
-
-  // sqlite3WhereFindTerm(column, WO_EQ|WO_IS|WO_ISNULL), then the checks of
-  // wherePathSatisfiesOrderBy's first loop: only the first term found
-  // counts.
-  bool held_by_where(const sql::OrderItem& item, const std::vector<ExprId>& terms) const {
-    const Column column = column_of(item);
-    if (!column.valid) return false;
-    for (const ExprId id : terms) {
-      const Expr& e = node(id);
-      if (e.kind == ExprKind::kIsNull) {
-        if (column_under(e.left) == column) return true;
-        continue;
-      }
-      const bool eq = e.kind == ExprKind::kBinary && e.op == Tk::kEq;
-      if (!eq && (e.kind != ExprKind::kIs || bound(id).truth)) continue;  // IS TRUE: a truth test
-      ExprId c = column_node(e.left);
-      ExprId value = e.right;
-      if (c == sql::kNoExpr || !(column_at(c) == column) || !is_constant(value)) {
-        c = column_node(e.right);
-        value = e.left;
-        if (c == sql::kNoExpr || !(column_at(c) == column) || !is_constant(value)) continue;
-      }
-      if (column.rowid) return true;  // no checks for the rowid
-      if (bound(id).comparison.collation != item.collation) return false;
-      const sql::Affinity right = bound(value).affinity;
-      return right == sql::Affinity::kNone || right == bound(c).affinity;
-    }
-    return false;
-  }
-
-  const sql::Statement& st_;
-  const sql::BoundStatement& b_;
-  const sql::BindTable& table_;
-  const std::vector<sql::ResultItem>& results_;
 };
 
 }  // namespace
@@ -520,8 +393,13 @@ Status apply_end_bound(Evaluator& evaluator, IndexAccess* access) {
   if (v.value()) {  // a NULL end: no row (OP_IsNull)
     for (std::size_t r = 0; r < access->ranges.size(); ++r) {
       KeyRange range = access->ranges[r];
-      range.end = sqlite_format::prefix_end(bounded_key(access->prefixes[r], *v.value(), access->key));
-      if (*range.start < *range.end) ranges.push_back(std::move(range));
+      const std::string bound = bounded_key(access->prefixes[r], *v.value(), access->key);
+      if (access->end_is_smaller) {
+        range.start = bound;
+      } else {
+        range.end = sqlite_format::prefix_end(bound);
+      }
+      if (!range.end || *range.start < *range.end) ranges.push_back(std::move(range));  // (no end: open above)
     }
   }
   access->ranges = std::move(ranges);
@@ -538,14 +416,8 @@ Status apply_rowid_bound(Evaluator& evaluator, const DeferredBound& bound, Acces
 
 Result<Access> plan_access(const sql::Statement& statement, const sql::BoundStatement& bound,
                            const std::vector<sql::ResultItem>* results, sql::ExprId where, Evaluator& evaluator,
-                           const PlanTable* table) {
-  return Planner(statement, bound, results, evaluator, table).run(where);
-}
-
-ScanOrder scan_order(const sql::Statement& statement, const sql::BoundStatement& bound,
-                     const sql::BindTable& table, const std::vector<sql::ResultItem>& results, sql::ExprId where,
-                     const std::vector<sql::OrderItem>& order_by, const Access& access) {
-  return OrderPlanner(statement, bound, table, results).run(where, order_by, access);
+                           const PlanTable* table, const OrderRequest* order) {
+  return Planner(statement, bound, results, evaluator, table).run(where, order);
 }
 
 }  // namespace exec

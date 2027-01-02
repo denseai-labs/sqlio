@@ -51,6 +51,7 @@ struct IndexAccess {
   // the first range's start. `prefixes` are the ranges' equality values,
   // `key` the index's key columns, to build each end.
   std::optional<DeferredBound> end;
+  bool end_is_smaller = false;  // reading backwards: the end is each range's smaller key
   std::vector<std::vector<Value>> prefixes;
   std::vector<sqlite_format::KeyColumn> key;
 };
@@ -70,6 +71,12 @@ struct Access {
   // access empty.
   std::optional<DeferredBound> rowid_lower;
   std::optional<DeferredBound> rowid_upper;
+  // With an ORDER BY (M6-5c-2): how many of its leading terms the reading
+  // order gives (SQLite's nOBSat; all of them: no sort), and whether the
+  // rows are read backwards (revMask: the rowid's range, or an index's
+  // ranges from the last).
+  std::size_t order_satisfied = 0;
+  bool reverse = false;
   bool uses_index() const noexcept { return index.position >= 0; }
   bool all() const noexcept {
     return !empty && !uses_index() && !rowid_lower && !rowid_upper &&
@@ -90,11 +97,9 @@ struct PlanTable {
   // DELETE: SQLite then wants one pass, WHERE_ONEPASS_DESIRED).
   std::vector<bool> used;
   bool writes = false;
-  // Reading the table in rowid order already gives the ORDER BY's order
-  // (scan_order): SQLite then keeps the table over a covering index, whose
-  // order would need a sort.
-  bool rowid_order_sorts = false;
 };
+
+struct OrderRequest;
 
 // The rowids `where` can match (all of them without a WHERE), as SQLite
 // sets its loop up before the first row: the terms with no column (joined
@@ -123,15 +128,16 @@ struct PlanTable {
 //   table's rows unless it covers the statement; the rowid's equality, IN,
 //   range or full scan costed alike; a covering index read in full for a
 //   SELECT; of equal cost the rowid, then the newest index (SQLite's index
-//   list). When the rowid order gives the ORDER BY, an index is taken only
-//   for an equality (the sort SQLite would weigh is M6-5c-2);
+//   list); with an ORDER BY (`order`, M6-5c-2) the sort each loop would
+//   need weighed as SQLite weighs it (order_planner), the access saying
+//   how much of the ORDER BY the reading order gives and its direction;
 // - only the chosen path's bounds are evaluated before the first row (an
 //   index's equality values column by column, then its range's), as
 //   SQLite codes its loop; the others are tested on each row with the rest
 //   of the WHERE. The ranges hold at least the matching rows.
 Result<Access> plan_access(const sql::Statement& statement, const sql::BoundStatement& bound,
                            const std::vector<sql::ResultItem>* results, sql::ExprId where, Evaluator& evaluator,
-                           const PlanTable* table = nullptr);
+                           const PlanTable* table = nullptr, const OrderRequest* order = nullptr);
 
 // Evaluates `access->end` and gives each range its end, dropping those
 // left empty (all of them for a NULL end); the end is then cleared.
@@ -139,30 +145,6 @@ Status apply_end_bound(Evaluator& evaluator, IndexAccess* access);
 
 // Evaluates a rowid bound and narrows `access` by it.
 Status apply_rowid_bound(Evaluator& evaluator, const DeferredBound& bound, Access* access);
-
-// Whether reading the table in rowid order (`access`) already gives the
-// rows in ORDER BY order, as SQLite's wherePathSatisfiesOrderBy decides it
-// for one table read through its rowid, so that no sort is needed (and a
-// LIMIT stops the reading): kAscending or kDescending (the table read
-// backwards), else kNone.
-// - A read through a rowid = or IS term (Access::one_row) is ordered
-//   whatever the ORDER BY; a range that holds one rowid is not.
-// - An ORDER BY term that is a column held by a WHERE term (joined by AND)
-//   `column = constant`, `column IS constant` (either side) or `column IS
-//   NULL` is satisfied: for = and IS, the first such term of the column
-//   must compare with the term's collation, and its constant have no
-//   affinity or the column's.
-// - The first other term must be the rowid (a rowid name or the INTEGER
-//   PRIMARY KEY, through an alias or a result number too, a column `*`
-//   gave included, under any COLLATE and NULLS): its direction is the
-//   order; every term after it is satisfied. No other term left:
-//   kAscending.
-// A WHERE side under COLLATE still names its column (exprAnalyze skips
-// COLLATE); the comparison's collation is what is checked.
-enum class ScanOrder { kNone, kAscending, kDescending };
-ScanOrder scan_order(const sql::Statement& statement, const sql::BoundStatement& bound,
-                     const sql::BindTable& table, const std::vector<sql::ResultItem>& results, sql::ExprId where,
-                     const std::vector<sql::OrderItem>& order_by, const Access& access);
 
 }  // namespace exec
 }  // namespace sqlio

@@ -11,6 +11,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <initializer_list>
 #include <string>
 #include <vector>
@@ -203,6 +204,85 @@ TEST(IndexAccessTest, RollbackToRereadsTheCurrentRangeToItsEnd) {
   ASSERT_EQ(run(f.a, "ROLLBACK TO s"), SQLIO_OK);  // 7 and 151 come back
   EXPECT_EQ(rest_of(s, {first}), ids({3, 7, 150, 151, 152}));
   ASSERT_EQ(run(f.a, "ROLLBACK"), SQLIO_OK);
+}
+
+// The same read backwards (M6-5c-2: ORDER BY k DESC through w_k): the
+// rest read at COMMIT is validated, a ROLLBACK TO reads on right before the
+// last entry returned (in its last batch too, and across an IN list's
+// ranges from the last), a ROLLBACK reads on from the snapshot.
+TEST(IndexAccessTest, ASelectReadingBackwardsGoesOnAsForwards) {
+  Fixture f;
+  const auto reversed = [](std::vector<long long> v) {
+    std::reverse(v.begin(), v.end());
+    return v;
+  };
+  for (const char* concurrent : {"", "INSERT INTO w VALUES (300, 150, 0)", "UPDATE w SET v = 1 WHERE id = 20"}) {
+    SCOPED_TRACE(concurrent);
+    ASSERT_EQ(run(f.a, "BEGIN; INSERT INTO other VALUES (9)"), SQLIO_OK);
+    sqlio_stmt* s = nullptr;
+    ASSERT_EQ(sqlio_prepare_v2(f.a, "SELECT id, v FROM w WHERE k > 5 AND k < 190 ORDER BY k DESC", -1, &s, nullptr),
+              SQLIO_OK);
+    ASSERT_EQ(sqlio_step(s), SQLIO_ROW);
+    EXPECT_EQ(sqlio_column_int64(s, 0), 189);
+    std::vector<long long> got{sqlio_column_int64(s, 0)};
+    if (*concurrent != '\0') {
+      ASSERT_EQ(run(f.b, concurrent), SQLIO_OK);
+    }
+    const int committed = run(f.a, "COMMIT");
+    if (*concurrent != '\0') {
+      EXPECT_EQ(committed, SQLIO_BUSY_SNAPSHOT) << "the unread part was validated";
+      sqlio_finalize(s);
+      ASSERT_EQ(run(f.b, "DELETE FROM w WHERE id = 300; UPDATE w SET v = 0 WHERE id = 20"), SQLIO_OK);
+      continue;
+    }
+    ASSERT_EQ(committed, SQLIO_OK);
+    EXPECT_EQ(rest_of(s, got), reversed(ids({}, 6, 189)));
+  }
+  // ROLLBACK TO in the middle of a long range.
+  ASSERT_EQ(run(f.a, "BEGIN; SAVEPOINT s; DELETE FROM w WHERE k BETWEEN 100 AND 150"), SQLIO_OK);
+  sqlio_stmt* s = nullptr;
+  ASSERT_EQ(sqlio_prepare_v2(f.a, "SELECT id FROM w WHERE k > 10 ORDER BY k DESC", -1, &s, nullptr), SQLIO_OK);
+  std::vector<long long> got;
+  for (int i = 0; i < 5; ++i) {
+    ASSERT_EQ(sqlio_step(s), SQLIO_ROW);
+    got.push_back(sqlio_column_int64(s, 0));
+  }
+  ASSERT_EQ(run(f.a, "ROLLBACK TO s"), SQLIO_OK);
+  EXPECT_EQ(rest_of(s, got), reversed(ids({}, 11, 200))) << "each row once, the restored ones included";
+  // ROLLBACK TO with the range's last batch buffered, and in an IN list.
+  ASSERT_EQ(run(f.a, "DELETE FROM w WHERE k IN (5, 7, 151)"), SQLIO_OK);
+  ASSERT_EQ(sqlio_prepare_v2(f.a, "SELECT id FROM w WHERE k BETWEEN 1 AND 10 ORDER BY k DESC", -1, &s, nullptr),
+            SQLIO_OK);
+  got.clear();
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_EQ(sqlio_step(s), SQLIO_ROW);
+    got.push_back(sqlio_column_int64(s, 0));
+  }
+  ASSERT_EQ(run(f.a, "ROLLBACK TO s; DELETE FROM w WHERE k IN (5, 7, 151)"), SQLIO_OK);
+  EXPECT_EQ(rest_of(s, got), ids({10, 9, 8, 6, 4, 3, 2, 1}));
+  ASSERT_EQ(sqlio_prepare_v2(f.a, "SELECT id FROM w WHERE k IN (3, 7, 150, 151, 152) ORDER BY k DESC", -1, &s, nullptr),
+            SQLIO_OK);
+  ASSERT_EQ(sqlio_step(s), SQLIO_ROW);
+  const long long first = sqlio_column_int64(s, 0);
+  ASSERT_EQ(run(f.a, "ROLLBACK TO s"), SQLIO_OK);  // 7 and 151 come back
+  EXPECT_EQ(rest_of(s, {first}), ids({152, 151, 150, 7, 3}));
+  ASSERT_EQ(run(f.a, "ROLLBACK"), SQLIO_OK);
+  // ROLLBACK: read on from the snapshot, backwards.
+  for (const char* query : {"SELECT id FROM w WHERE k > 10 ORDER BY k DESC",
+                            "SELECT id FROM w WHERE k IN (5, 150, 160) ORDER BY k DESC"}) {
+    SCOPED_TRACE(query);
+    ASSERT_EQ(run(f.a, "BEGIN; INSERT INTO w VALUES (900, 155, 0)"), SQLIO_OK);
+    ASSERT_EQ(sqlio_prepare_v2(f.a, query, -1, &s, nullptr), SQLIO_OK);
+    ASSERT_EQ(sqlio_step(s), SQLIO_ROW);
+    const long long head = sqlio_column_int64(s, 0);
+    ASSERT_EQ(run(f.a, "ROLLBACK"), SQLIO_OK);
+    const std::vector<long long> rest = rest_of(s, {head});
+    if (std::string(query).find(" IN (") == std::string::npos) {
+      EXPECT_EQ(rest, reversed(ids({}, 11, 200))) << "the rolled-back row 900 not among them";
+    } else {
+      EXPECT_EQ(rest, ids({160, 150, 5}));
+    }
+  }
 }
 
 // ROLLBACK TO and then COMMIT with a row of a taken-back insert buffered:
